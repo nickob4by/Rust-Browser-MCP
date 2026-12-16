@@ -179,8 +179,12 @@
     if (!root) {
       throw new Error(`Scope selector "${args.selector}" not found.`);
     }
-    const raw = root.innerText || root.textContent || "";
-    const normalized = raw.replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+    const raw = root.isContentEditable
+      ? extractContentEditableText(root)
+      : (typeof root.innerText === "string" ? root.innerText : (root.textContent || ""));
+    const normalized = root.isContentEditable
+      ? raw
+      : raw.replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
     const truncated = normalized.length > maxChars;
     return {
       url: location.href,
@@ -210,22 +214,198 @@
     };
   }
 
-  function doType(args) {
-    const el = resolveTarget(args);
-    const text = String(args.text ?? "");
+  function normalizeLineEndings(str) {
+    return String(str ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  }
+
+  const BLOCK_TAGS = new Set(["P", "DIV", "LI", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "PRE"]);
+
+  function extractInlineText(node) {
+    let out = "";
+    const children = Array.from(node.childNodes || []);
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (child.nodeType === Node.TEXT_NODE) {
+        out += child.nodeValue || "";
+      } else if (child.nodeType === Node.ELEMENT_NODE) {
+        if (child.tagName === "BR") {
+          // Ignore a single trailing sentinel <br> inside a block element
+          const isLast = i === children.length - 1;
+          if (!isLast) {
+            out += "\n";
+          }
+        } else {
+          out += extractInlineText(child);
+        }
+      }
+    }
+    return out;
+  }
+
+  function extractContentEditableText(el) {
+    const strippedText = (el.textContent || "").replace(/\u200B/g, "");
+    if (strippedText.length === 0) {
+      return "";
+    }
+    const children = Array.from(el.childNodes || []);
+    const hasBlocks = children.some(
+      (c) => c.nodeType === Node.ELEMENT_NODE && BLOCK_TAGS.has(c.tagName)
+    );
+    if (hasBlocks) {
+      const lines = [];
+      for (const child of children) {
+        if (child.nodeType === Node.ELEMENT_NODE && BLOCK_TAGS.has(child.tagName)) {
+          lines.push(extractInlineText(child));
+        } else if (child.nodeType === Node.TEXT_NODE) {
+          const t = child.nodeValue || "";
+          if (t.trim().length > 0) lines.push(t);
+        } else if (child.nodeType === Node.ELEMENT_NODE && child.tagName === "BR") {
+          lines.push("");
+        }
+      }
+      return normalizeLineEndings(lines.join("\n")).replace(/\u200B/g, "");
+    }
+    return normalizeLineEndings(extractInlineText(el)).replace(/\u200B/g, "");
+  }
+
+  function readEditableValue(el) {
+    if (el.isContentEditable) {
+      return extractContentEditableText(el);
+    }
+    return normalizeLineEndings(el.value ?? "");
+  }
+
+  function normalizeRenderedForCompare(actual, expected) {
+    let rendered = actual;
+    // Rich editors / Chromium often keep one trailing sentinel '\n' from a trailing <br>
+    if (!expected.endsWith("\n") && rendered.endsWith("\n") && rendered.slice(0, -1) === expected) {
+      rendered = rendered.slice(0, -1);
+    }
+    return rendered;
+  }
+
+  function setSelectionInside(el, collapseToEnd) {
+    const sel = window.getSelection();
+    if (!sel) return false;
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    if (collapseToEnd) {
+      range.collapse(false);
+    }
+    sel.removeAllRanges();
+    sel.addRange(range);
+    return true;
+  }
+
+  function dispatchPlainTextPaste(el, text) {
+    try {
+      const dt = new DataTransfer();
+      dt.setData("text/plain", text);
+      const ev = new ClipboardEvent("paste", {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt
+      });
+      const notCancelled = el.dispatchEvent(ev);
+      return !notCancelled || ev.defaultPrevented;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function waitForReconciliation() {
+    return new Promise((resolve) => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          setTimeout(resolve, 60);
+        });
+      });
+    });
+  }
+
+  async function doType(args) {
+    let el = resolveTarget(args);
+    const text = normalizeLineEndings(args.text ?? "");
     const clear = args.clear !== false;
+    const tag = el.tagName.toLowerCase();
+    const isPassword = tag === "input" && (el.type || "").toLowerCase() === "password";
+
+    if (!el.isContentEditable && tag !== "input" && tag !== "textarea") {
+      throw new Error(`Target element <${tag}> is not an editable input, textarea, or contenteditable element.`);
+    }
+    if (!isVisible(el)) {
+      throw new Error("Target editable element is not visible. Submission blocked.");
+    }
+
     el.scrollIntoView({ block: "center", behavior: "instant" });
     el.focus();
 
+    const beforeValue = readEditableValue(el);
+    const cleanBefore = (beforeValue.endsWith("\n") && el.isContentEditable && !beforeValue.endsWith("\n\n"))
+      ? beforeValue.slice(0, -1)
+      : beforeValue;
+    const expectedValue = clear ? text : cleanBefore + text;
+
     if (el.isContentEditable) {
-      if (clear) el.textContent = "";
-      el.textContent = clear ? text : (el.textContent || "") + text;
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" }));
+      if (clear) {
+        setSelectionInside(el, false);
+        if (text.length === 0) {
+          const delEv = new InputEvent("beforeinput", {
+            bubbles: true,
+            cancelable: true,
+            inputType: "deleteContentBackward"
+          });
+          const notCancelled = el.dispatchEvent(delEv);
+          if (notCancelled && !delEv.defaultPrevented) {
+            document.execCommand("delete", false);
+          }
+        } else {
+          // Prefer editor-intercepted plain-text paste (Lexical/Messenger/Draft/ProseMirror),
+          // which atomically replaces the selection and preserves \n\n + emoji without Enter.
+          const pasteHandled = dispatchPlainTextPaste(el, text);
+          if (!pasteHandled) {
+            setSelectionInside(el, false);
+            document.execCommand("insertText", false, text);
+          }
+        }
+      } else {
+        setSelectionInside(el, true);
+        if (text.length > 0) {
+          const pasteHandled = dispatchPlainTextPaste(el, text);
+          if (!pasteHandled) {
+            setSelectionInside(el, true);
+            document.execCommand("insertText", false, text);
+          }
+        }
+      }
     } else {
       const next = clear ? text : String(el.value || "") + text;
       setNativeValue(el, next);
-      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    // Wait two animation frames + brief settle for React/Lexical reconciliation
+    await waitForReconciliation();
+
+    // Re-resolve if the editor replaced the DOM node during reconciliation
+    if (!el.isConnected) {
+      try {
+        el = resolveTarget(args);
+      } catch (_) {
+        throw new Error("Target editor node was detached during reconciliation and could not be re-resolved. Submission blocked.");
+      }
+    }
+
+    const rawActual = readEditableValue(el);
+    const actual = normalizeRenderedForCompare(rawActual, expectedValue);
+
+    if (actual !== expectedValue) {
+      const expLines = expectedValue.length === 0 ? 0 : expectedValue.split("\n").length;
+      const actLines = actual.length === 0 ? 0 : actual.split("\n").length;
+      throw new Error(
+        `Typed text did not persist after editor reconciliation (expected length=${expectedValue.length} lines=${expLines}, rendered length=${actual.length} lines=${actLines}). Submission blocked.`
+      );
     }
 
     if (args.submit) {
@@ -236,19 +416,19 @@
       }
     }
 
-    const isPassword = el.tagName.toLowerCase() === "input" && (el.type || "").toLowerCase() === "password";
     return {
       typed: true,
+      verified: true,
       masked: isPassword,
-      valueLength: text.length
+      valueLength: actual.length
     };
   }
 
-  function doFillForm(args) {
+  async function doFillForm(args) {
     const fields = Array.isArray(args.fields) ? args.fields : [];
     const filled = [];
     for (const f of fields) {
-      const res = doType({ ref: f.ref, selector: f.selector, text: f.value ?? "", clear: f.clear !== false, submit: false });
+      const res = await doType({ ref: f.ref, selector: f.selector, text: f.value ?? "", clear: f.clear !== false, submit: false });
       filled.push({ ref: f.ref || null, selector: f.selector || null, ...res });
     }
     let submitted = false;
@@ -357,8 +537,8 @@
       case "snapshot": return doSnapshot(args || {});
       case "read_page": return doReadPage(args || {});
       case "click": return doClick(args || {});
-      case "type": return doType(args || {});
-      case "fill_form": return doFillForm(args || {});
+      case "type": return await doType(args || {});
+      case "fill_form": return await doFillForm(args || {});
       case "select": return doSelect(args || {});
       case "hover": return doHover(args || {});
       case "scroll": return doScroll(args || {});
