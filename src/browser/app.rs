@@ -11,12 +11,14 @@ use wry::{WebContext, WebView, WebViewBuilder};
 
 use crate::core::protocol::RpcResponse;
 use crate::core::security::{
-    assert_safe_http_url, normalize_address_bar_input, DomainPolicy, PolicyMode,
+    assert_safe_http_url, default_downloads_dir, normalize_address_bar_input, DomainPolicy,
+    PolicyMode,
 };
 
 use super::rpc_server::run_rpc_server;
 use super::screenshot::capture_png_response;
 use super::tabs::{chrome_bar_bounds, DomIpcSignal, TabManager};
+use super::upload::upload_files_response;
 
 const CHROME_BAR_HTML: &str = include_str!("../../assets/chrome_bar.html");
 const DEFAULT_HOME_URL: &str = "https://www.google.com";
@@ -36,6 +38,11 @@ pub enum BrowserEvent {
         tab_id: u64,
         url: String,
         finished: bool,
+    },
+    DownloadCompleted {
+        url: String,
+        path: Option<String>,
+        success: bool,
     },
     RpcCall {
         id: String,
@@ -119,6 +126,7 @@ fn is_mutating_tool(tool: &str) -> bool {
             | "browser_hover"
             | "browser_scroll"
             | "browser_press_key"
+            | "browser_upload_file"
     )
 }
 
@@ -152,7 +160,9 @@ pub fn run_browser(
         .build_as_child(&window)
         .map_err(|e| format!("Failed to build chrome bar WebView: {e}"))?;
 
-    let mut tab_manager = TabManager::new();
+    let downloads_dir = default_downloads_dir();
+    let _ = std::fs::create_dir_all(&downloads_dir);
+    let mut tab_manager = TabManager::new(downloads_dir);
     let mut guardrails = GuardrailState::new(auto_login_popup);
 
     // Open initial user login tab
@@ -262,6 +272,9 @@ pub fn run_browser(
                 } => {
                     tab_manager.on_page_load(tab_id, url, finished);
                     push_chrome_state(&chrome_webview, &tab_manager, &guardrails, port);
+                }
+                BrowserEvent::DownloadCompleted { url, path, success } => {
+                    tab_manager.on_download_completed(url, path, success);
                 }
                 BrowserEvent::RpcCall {
                     id,
@@ -473,7 +486,9 @@ fn handle_rpc_tool(
                 "aiTabCount": tab_manager.ai_tab_count(),
                 "aiTabCap": tab_manager.ai_tab_cap(),
                 "totalTabs": tab_manager.summaries().len(),
-                "activeTab": active_tab
+                "activeTab": active_tab,
+                "downloadsDir": tab_manager.downloads_dir().display().to_string(),
+                "recentDownloads": tab_manager.recent_downloads()
             }),
         ));
         return false;
@@ -737,6 +752,44 @@ fn handle_rpc_tool(
             };
             let url = tab.url.clone();
             capture_png_response(&tab.webview, id, tid, url, reply);
+            false
+        }
+        "browser_upload_file" => {
+            let tid = match tab_manager.resolve_tab_id(requested_tab_id) {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, e));
+                    return false;
+                }
+            };
+            let Some(tab) = tab_manager.get(tid) else {
+                let _ = reply.send(RpcResponse::err(id, format!("Tab {tid} not found.")));
+                return false;
+            };
+            if let Ok(parsed) = url::Url::parse(&tab.url) {
+                if let Err(e) = guardrails.policy.check_url(&parsed) {
+                    let _ = reply.send(RpcResponse::err(id, e));
+                    return false;
+                }
+            }
+            let selector = if let Some(r) = args.get("ref").and_then(|v| v.as_str()) {
+                format!("[data-rbm-ref=\"{}\"]", r.replace('"', "\\\""))
+            } else {
+                args.get("selector")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("input[type='file']")
+                    .to_string()
+            };
+            let files: Vec<String> = args
+                .get("files")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            upload_files_response(&tab.webview, id, tid, selector, files, reply);
             false
         }
         "messenger_get_state"

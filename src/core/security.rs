@@ -123,6 +123,16 @@ pub fn default_profile_dir() -> PathBuf {
         .join("profile")
 }
 
+pub fn default_downloads_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("RUST_BROWSER_MCP_DOWNLOADS_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    config_dir().join("downloads")
+}
+
 pub fn resolve_rpc_port(cli_override: Option<u16>) -> u16 {
     if let Some(p) = cli_override {
         return p;

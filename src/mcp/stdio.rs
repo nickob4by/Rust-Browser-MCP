@@ -338,7 +338,7 @@ mod tests {
         .await
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 27);
 
         // Notification returns None
         let notif = handle_jsonrpc_message(

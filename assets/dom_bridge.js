@@ -197,17 +197,26 @@
 
   function doClick(args) {
     const el = resolveTarget(args);
+    const doubleClick = args.doubleClick === true;
     el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     el.focus?.();
     const rect = el.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
-    for (const evType of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
-      el.dispatchEvent(new MouseEvent(evType, { bubbles: true, cancelable: true, clientX: cx, clientY: cy, view: window }));
+    const fireClickCycle = (detail) => {
+      for (const evType of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
+        el.dispatchEvent(new MouseEvent(evType, { bubbles: true, cancelable: true, clientX: cx, clientY: cy, detail, view: window }));
+      }
+      el.click();
+    };
+    fireClickCycle(1);
+    if (doubleClick) {
+      fireClickCycle(2);
+      el.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true, clientX: cx, clientY: cy, detail: 2, view: window }));
     }
-    el.click();
     return {
       clicked: true,
+      doubleClick,
       tag: el.tagName.toLowerCase(),
       label: cleanText(el.getAttribute("aria-label") || el.innerText || el.value, 80),
       url: location.href
@@ -327,7 +336,16 @@
     let el = resolveTarget(args);
     const text = normalizeLineEndings(args.text ?? "");
     const clear = args.clear !== false;
-    const tag = el.tagName.toLowerCase();
+    let tag = el.tagName.toLowerCase();
+
+    if (!el.isContentEditable && tag !== "input" && tag !== "textarea") {
+      const inner = el.querySelector("[contenteditable='true'], [contenteditable=''], textarea, input:not([type='hidden'])");
+      if (inner && isVisible(inner)) {
+        el = inner;
+        tag = el.tagName.toLowerCase();
+      }
+    }
+
     const isPassword = tag === "input" && (el.type || "").toLowerCase() === "password";
 
     if (!el.isContentEditable && tag !== "input" && tag !== "textarea") {
@@ -347,6 +365,40 @@
     const expectedValue = clear ? text : cleanBefore + text;
 
     if (el.isContentEditable) {
+      const insertViaFallbacks = (collapseToEnd) => {
+        setSelectionInside(el, collapseToEnd);
+        const pasteHandled = dispatchPlainTextPaste(el, text);
+        const afterPaste = normalizeRenderedForCompare(readEditableValue(el), expectedValue);
+        if (!pasteHandled || afterPaste !== expectedValue) {
+          setSelectionInside(el, collapseToEnd);
+          document.execCommand("insertText", false, text);
+        }
+        const afterExec = normalizeRenderedForCompare(readEditableValue(el), expectedValue);
+        if (afterExec !== expectedValue) {
+          // Last-resort fallback for editors that reject both synthetic paste and execCommand
+          setSelectionInside(el, collapseToEnd);
+          const bi = new InputEvent("beforeinput", {
+            bubbles: true,
+            cancelable: true,
+            inputType: "insertText",
+            data: text
+          });
+          const notCancelled = el.dispatchEvent(bi);
+          if (notCancelled && !bi.defaultPrevented) {
+            if (clear) {
+              el.textContent = text;
+            } else {
+              el.textContent = cleanBefore + text;
+            }
+          }
+          el.dispatchEvent(new InputEvent("input", {
+            bubbles: true,
+            inputType: "insertText",
+            data: text
+          }));
+        }
+      };
+
       if (clear) {
         setSelectionInside(el, false);
         if (text.length === 0) {
@@ -360,22 +412,12 @@
             document.execCommand("delete", false);
           }
         } else {
-          // Prefer editor-intercepted plain-text paste (Lexical/Messenger/Draft/ProseMirror),
-          // which atomically replaces the selection and preserves \n\n + emoji without Enter.
-          const pasteHandled = dispatchPlainTextPaste(el, text);
-          if (!pasteHandled) {
-            setSelectionInside(el, false);
-            document.execCommand("insertText", false, text);
-          }
+          insertViaFallbacks(false);
         }
       } else {
         setSelectionInside(el, true);
         if (text.length > 0) {
-          const pasteHandled = dispatchPlainTextPaste(el, text);
-          if (!pasteHandled) {
-            setSelectionInside(el, true);
-            document.execCommand("insertText", false, text);
-          }
+          insertViaFallbacks(true);
         }
       }
     } else {

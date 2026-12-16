@@ -152,12 +152,31 @@ pub fn core_tool_definitions() -> Vec<Value> {
             true,
         ),
         tool_def(
-            "browser_click",
-            "Click an interactive element by snapshot ref or CSS selector.",
+            "browser_upload_file",
+            "Upload one or more local files into an <input type='file'> element via CDP DOM.setFileInputFiles (bypasses the OS file dialog).",
             json!({
                 "tabId": tab_id,
                 "ref": el_ref,
-                "selector": css
+                "selector": css,
+                "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "items": { "type": "string", "minLength": 1, "maxLength": 1024 },
+                    "description": "Absolute local file paths to attach to the file input."
+                }
+            }),
+            &["files"],
+            false,
+        ),
+        tool_def(
+            "browser_click",
+            "Click (or double-click) an interactive element by snapshot ref or CSS selector.",
+            json!({
+                "tabId": tab_id,
+                "ref": el_ref,
+                "selector": css,
+                "doubleClick": { "type": "boolean", "description": "Dispatch a double-click (dblclick) event (default: false)." }
             }),
             &[],
             false,
@@ -321,6 +340,20 @@ pub fn validate_core_tool(name: &str, args: &Value) -> Result<(), String> {
         "browser_click" | "browser_hover" => {
             if args.get("ref").is_none() && args.get("selector").is_none() {
                 return Err("Either 'ref' or 'selector' is required.".to_string());
+            }
+        }
+        "browser_upload_file" => {
+            let files = args
+                .get("files")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "'files' array of local file paths is required.".to_string())?;
+            if files.is_empty() || files.len() > 20 {
+                return Err("'files' must contain between 1 and 20 file paths.".to_string());
+            }
+            for f in files {
+                if f.as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
+                    return Err("Each entry in 'files' must be a non-empty string path.".to_string());
+                }
             }
         }
         "browser_type" => {

@@ -5,8 +5,10 @@ use wry::WebView;
 
 use crate::core::protocol::RpcResponse;
 
-/// Capture the visible viewport of a WebView2 tab as a base64-encoded PNG
-/// and resolve the RPC response directly in the COM completion handler (zero thread spawns).
+/// Capture the visible viewport of a WebView2 tab as a base64-encoded PNG.
+/// Prefers DevTools `Page.captureScreenshot` (which reads back the Chromium compositor
+/// cleanly even on occluded/background windows or GPU-composited overlays like Drive PDF
+/// previews) and falls back to `ICoreWebView2::CapturePreview` on failure.
 #[cfg(target_os = "windows")]
 pub fn capture_png_response(
     webview: &WebView,
@@ -17,64 +19,131 @@ pub fn capture_png_response(
 ) {
     use std::cell::RefCell;
     use std::rc::Rc;
-    use webview2_com::CapturePreviewCompletedHandler;
-    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+    };
+    use webview2_com::{
+        CallDevToolsProtocolMethodCompletedHandler, CapturePreviewCompletedHandler,
+    };
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
+    use windows_core::{w, HSTRING};
     use wry::WebViewExtWindows;
 
     let controller = webview.controller();
     let core = match unsafe { controller.CoreWebView2() } {
         Ok(c) => c,
         Err(e) => {
-            let _ = reply.send(RpcResponse::err(id, format!("Failed to access CoreWebView2: {e}")));
+            let _ = reply.send(RpcResponse::err(
+                id,
+                format!("Failed to access CoreWebView2: {e}"),
+            ));
             return;
         }
     };
 
-    let stream: IStream = match unsafe { CreateStreamOnHGlobal(Default::default(), true) } {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = reply.send(RpcResponse::err(id, format!("Failed to allocate screenshot stream: {e}")));
-            return;
-        }
-    };
-
-    let stream_clone = stream.clone();
     let reply_cell = Rc::new(RefCell::new(Some((id, reply))));
-    let reply_for_cb = reply_cell.clone();
+    let reply_for_cdp = reply_cell.clone();
+    let core_for_fallback = core.clone();
+    let url_for_cdp = url.clone();
 
-    let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
-        if let Some((req_id, tx)) = reply_for_cb.borrow_mut().take() {
-            let resp = match hr {
-                Ok(()) => match read_stream_to_base64(&stream_clone) {
-                    Ok(b64) => RpcResponse::ok(
-                        req_id,
-                        json!({
-                            "tabId": tab_id,
-                            "url": url,
-                            "mimeType": "image/png",
-                            "data": b64
-                        }),
-                    ),
-                    Err(e) => RpcResponse::err(req_id, e),
-                },
-                Err(e) => RpcResponse::err(req_id, format!("WebView2 CapturePreview failed: {e}")),
-            };
-            let _ = tx.send(resp);
-        }
-        Ok(())
-    }));
+    let cdp_handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+        move |hr, result_json| {
+            if let Ok(()) = hr {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&result_json) {
+                    if let Some(b64) = parsed.get("data").and_then(|v| v.as_str()) {
+                        if !b64.is_empty() {
+                            if let Some((req_id, tx)) = reply_for_cdp.borrow_mut().take() {
+                                let _ = tx.send(RpcResponse::ok(
+                                    req_id,
+                                    json!({
+                                        "tabId": tab_id,
+                                        "url": url_for_cdp,
+                                        "mimeType": "image/png",
+                                        "data": b64
+                                    }),
+                                ));
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            // Fall back to CapturePreview if CDP capture failed or returned empty data.
+            if let Some((req_id, tx)) = reply_for_cdp.borrow_mut().take() {
+                capture_via_preview(&core_for_fallback, req_id, tab_id, url_for_cdp.clone(), tx);
+            }
+            Ok(())
+        },
+    ));
 
-    if let Err(e) = unsafe {
-        core.CapturePreview(
-            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
-            &stream,
-            &handler,
-        )
-    } {
+    let method = w!("Page.captureScreenshot");
+    let params = HSTRING::from(r#"{"format":"png"}"#);
+    if unsafe { core.CallDevToolsProtocolMethod(method, &params, &cdp_handler) }.is_err() {
         if let Some((req_id, tx)) = reply_cell.borrow_mut().take() {
-            let _ = tx.send(RpcResponse::err(req_id, format!("CapturePreview call failed: {e}")));
+            capture_via_preview(&core, req_id, tab_id, url, tx);
+        }
+    }
+
+    fn capture_via_preview(
+        core: &ICoreWebView2,
+        id: String,
+        tab_id: u64,
+        url: String,
+        reply: oneshot::Sender<RpcResponse>,
+    ) {
+        let stream: IStream = match unsafe { CreateStreamOnHGlobal(Default::default(), true) } {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = reply.send(RpcResponse::err(
+                    id,
+                    format!("Failed to allocate screenshot stream: {e}"),
+                ));
+                return;
+            }
+        };
+
+        let stream_clone = stream.clone();
+        let reply_cell = Rc::new(RefCell::new(Some((id, reply))));
+        let reply_for_cb = reply_cell.clone();
+
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
+            if let Some((req_id, tx)) = reply_for_cb.borrow_mut().take() {
+                let resp = match hr {
+                    Ok(()) => match read_stream_to_base64(&stream_clone) {
+                        Ok(b64) => RpcResponse::ok(
+                            req_id,
+                            json!({
+                                "tabId": tab_id,
+                                "url": url,
+                                "mimeType": "image/png",
+                                "data": b64
+                            }),
+                        ),
+                        Err(e) => RpcResponse::err(req_id, e),
+                    },
+                    Err(e) => {
+                        RpcResponse::err(req_id, format!("WebView2 CapturePreview failed: {e}"))
+                    }
+                };
+                let _ = tx.send(resp);
+            }
+            Ok(())
+        }));
+
+        if let Err(e) = unsafe {
+            core.CapturePreview(
+                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                &stream,
+                &handler,
+            )
+        } {
+            if let Some((req_id, tx)) = reply_cell.borrow_mut().take() {
+                let _ = tx.send(RpcResponse::err(
+                    req_id,
+                    format!("CapturePreview call failed: {e}"),
+                ));
+            }
         }
     }
 
