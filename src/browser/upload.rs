@@ -35,8 +35,49 @@ pub fn validate_upload_paths(files: &[String]) -> Result<Vec<String>, String> {
     Ok(resolved)
 }
 
+/// Recursively search a pierced CDP `DOM.getDocument` tree (children, shadowRoots,
+/// and iframe `contentDocument`s) for the first `<input type="file">` node and return
+/// its `backendNodeId`.
+#[cfg(target_os = "windows")]
+fn find_file_input_backend_node_id(node: &Value) -> Option<i64> {
+    if node.get("nodeName").and_then(|v| v.as_str()).map(|s| s.eq_ignore_ascii_case("INPUT")).unwrap_or(false) {
+        if let Some(attrs) = node.get("attributes").and_then(|v| v.as_array()) {
+            let mut i = 0;
+            while i + 1 < attrs.len() {
+                if attrs[i].as_str().map(|k| k.eq_ignore_ascii_case("type")).unwrap_or(false)
+                    && attrs[i + 1].as_str().map(|v| v.eq_ignore_ascii_case("file")).unwrap_or(false)
+                {
+                    return node.get("backendNodeId").and_then(|b| b.as_i64());
+                }
+                i += 2;
+            }
+        }
+    }
+    if let Some(doc) = node.get("contentDocument") {
+        if let Some(found) = find_file_input_backend_node_id(doc) {
+            return Some(found);
+        }
+    }
+    if let Some(shadows) = node.get("shadowRoots").and_then(|v| v.as_array()) {
+        for s in shadows {
+            if let Some(found) = find_file_input_backend_node_id(s) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+        for c in children {
+            if let Some(found) = find_file_input_backend_node_id(c) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 /// Attach local files to a file input (`<input type="file">`) via WebView2 DevTools Protocol
-/// (`DOM.getDocument` -> `DOM.querySelector` -> `DOM.setFileInputFiles`), bypassing the OS dialog.
+/// (`DOM.getDocument` -> `DOM.querySelector` / pierced iframe & shadow-DOM fallback -> `DOM.setFileInputFiles`),
+/// bypassing the OS file dialog.
 #[cfg(target_os = "windows")]
 pub fn upload_files_response(
     webview: &WebView,
@@ -88,11 +129,14 @@ pub fn upload_files_response(
                 }
                 return Ok(());
             }
-            let root_id = serde_json::from_str::<Value>(&result_json)
-                .ok()
-                .and_then(|v| v.pointer("/root/nodeId").and_then(|n| n.as_i64()))
+            let parsed_doc = serde_json::from_str::<Value>(&result_json).ok();
+            let root_node = parsed_doc.as_ref().and_then(|v| v.get("root"));
+            let root_id = root_node
+                .and_then(|r| r.get("nodeId").and_then(|n| n.as_i64()))
                 .unwrap_or(0);
-            if root_id <= 0 {
+            let pierced_backend_id = root_node.and_then(find_file_input_backend_node_id);
+
+            if root_id <= 0 && pierced_backend_id.is_none() {
                 if let Some((req_id, tx)) = reply_step1.borrow_mut().take() {
                     let _ = tx.send(RpcResponse::err(
                         req_id,
@@ -109,30 +153,30 @@ pub fn upload_files_response(
 
             let qs_handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
                 move |hr2, qs_json| {
-                    if let Err(e) = hr2 {
-                        if let Some((req_id, tx)) = reply_step2.borrow_mut().take() {
-                            let _ = tx.send(RpcResponse::err(
-                                req_id,
-                                format!("CDP DOM.querySelector failed: {e}"),
-                            ));
-                        }
-                        return Ok(());
-                    }
-                    let node_id = serde_json::from_str::<Value>(&qs_json)
-                        .ok()
-                        .and_then(|v| v.get("nodeId").and_then(|n| n.as_i64()))
-                        .unwrap_or(0);
-                    if node_id <= 0 {
+                    let node_id = if hr2.is_ok() {
+                        serde_json::from_str::<Value>(&qs_json)
+                            .ok()
+                            .and_then(|v| v.get("nodeId").and_then(|n| n.as_i64()))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+
+                    let set_params = if node_id > 0 {
+                        json!({ "nodeId": node_id, "files": files_step2 }).to_string()
+                    } else if let Some(bid) = pierced_backend_id {
+                        json!({ "backendNodeId": bid, "files": files_step2 }).to_string()
+                    } else {
                         if let Some((req_id, tx)) = reply_step2.borrow_mut().take() {
                             let _ = tx.send(RpcResponse::err(
                                 req_id,
                                 format!(
-                                    "File input matching selector '{selector_step2}' not found in DOM."
+                                    "File input matching selector '{selector_step2}' not found in DOM, shadow roots, or iframes."
                                 ),
                             ));
                         }
                         return Ok(());
-                    }
+                    };
 
                     let reply_step3 = reply_step2.clone();
                     let selector_step3 = selector_step2.clone();
@@ -162,11 +206,6 @@ pub fn upload_files_response(
                         },
                     ));
 
-                    let set_params = json!({
-                        "nodeId": node_id,
-                        "files": files_step2
-                    })
-                    .to_string();
                     let set_params_h = HSTRING::from(set_params);
                     if let Err(e) = unsafe {
                         core_step2.CallDevToolsProtocolMethod(
@@ -210,7 +249,7 @@ pub fn upload_files_response(
         },
     ));
 
-    let doc_params = HSTRING::from(r#"{"depth":1,"pierce":true}"#);
+    let doc_params = HSTRING::from(r#"{"depth":-1,"pierce":true}"#);
     if let Err(e) = unsafe {
         core.CallDevToolsProtocolMethod(w!("DOM.getDocument"), &doc_params, &doc_handler)
     } {
