@@ -21,8 +21,6 @@ pub async fn run_rpc_server(
         .await
         .map_err(|e| format!("Failed to bind local RPC bridge on {addr}: {e}"))?;
 
-    eprintln!("[rust-browser-mcp] Local RPC bridge listening on {addr}");
-
     loop {
         let (stream, _) = listener
             .accept()
