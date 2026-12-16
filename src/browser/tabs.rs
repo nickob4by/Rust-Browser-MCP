@@ -13,7 +13,10 @@ use super::app::BrowserEvent;
 
 pub const CHROME_BAR_HEIGHT: f64 = 76.0;
 pub const DEFAULT_AI_TAB_CAP: usize = 5;
-const DOM_BRIDGE_JS: &str = include_str!("../../assets/dom_bridge.js");
+#[cfg(feature = "local-fixture")]
+const DOM_BRIDGE_JS: &str = concat!("const RBM_CHAT_ORIGIN = 'http://127.0.0.1:18786';\n",include_str!("../../assets/dom_bridge.js"));
+#[cfg(not(feature = "local-fixture"))]
+const DOM_BRIDGE_JS: &str = concat!("const RBM_CHAT_ORIGIN = 'https://www.messenger.com';\n",include_str!("../../assets/dom_bridge.js"));
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

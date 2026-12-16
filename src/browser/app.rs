@@ -111,6 +111,8 @@ fn is_mutating_tool(tool: &str) -> bool {
             | "browser_go_forward"
             | "browser_reload"
             | "browser_click"
+            | "messenger_prepare_message"
+            | "messenger_send_verified"
             | "browser_type"
             | "browser_fill_form"
             | "browser_select"
@@ -737,7 +739,10 @@ fn handle_rpc_tool(
             capture_png_response(&tab.webview, id, tid, url, reply);
             false
         }
-        "browser_snapshot"
+        "messenger_get_state"
+        | "messenger_prepare_message"
+        | "messenger_send_verified"
+        | "browser_snapshot"
         | "browser_read_page"
         | "browser_click"
         | "browser_type"

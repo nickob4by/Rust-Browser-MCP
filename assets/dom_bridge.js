@@ -513,27 +513,137 @@
     }
     const selector = args.selector ? String(args.selector) : null;
     const text = args.text ? String(args.text) : null;
-    const start = Date.now();
+    return observeUntil(() => {
+      const ok = (!selector || document.querySelector(selector)) &&
+        (!text || document.body?.innerText.includes(text));
+      return ok && {matched:true};
+    }, timeoutMs);
+  }
+
+  function observeUntil(probe, ms) {
+    const start = performance.now();
     return new Promise((resolve, reject) => {
-      function check() {
-        const selOk = !selector || !!document.querySelector(selector);
-        const textOk = !text || (document.body && (document.body.innerText || "").includes(text));
-        if (selOk && textOk) {
-          resolve({ matched: true, elapsedMs: Date.now() - start });
-          return;
-        }
-        if (Date.now() - start >= timeoutMs) {
-          reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${selector || text || "condition"}.`));
-          return;
-        }
-        setTimeout(check, 100);
+      const observer = new MutationObserver(check);
+      const timeout = setTimeout(() => finish(null, new Error("Timed out waiting for condition")), ms);
+      // Catch CSS-only changes that do not produce a mutation.
+      const fallback = setInterval(check, 500);
+      function finish(value, error) {
+        observer.disconnect();
+        clearTimeout(timeout);
+        clearInterval(fallback);
+        if (error) reject(error);
+        else resolve({...value, elapsedMs: Math.round(performance.now() - start)});
       }
+      function check() {
+        try {
+          const value = probe();
+          if (value) finish(value);
+        } catch (e) { finish(null, e); }
+      }
+      observer.observe(document, {childList:true, subtree:true, attributes:true, characterData:true});
       check();
     });
   }
 
+  const composer = '[role=main] [contenteditable=true][role=textbox]';
+  const singleVisible = (root, css) => {
+    const found = Array.from(root.querySelectorAll(css)).filter(isVisible);
+    return found.length === 1 ? found[0] : null;
+  };
+  let prepared = null;
+  const submitted = new Set();
+
+  function chat(args) {
+    if (location.origin !== RBM_CHAT_ORIGIN || location.pathname.replace(/\/$/, "") !== "/t/" + args.threadId)
+      throw new Error("Wrong Messenger origin or conversation");
+    const box = singleVisible(document, composer);
+    if (!box || box.getAttribute("aria-disabled") === "true") return null;
+    const root = box.closest("[role=main]");
+    const account = singleVisible(document, '[role=navigation] [aria-label$=" Settings, help and more"]');
+    if (!account) return null;
+    const sender = account.getAttribute("aria-label").replace(/ Settings, help and more$/, "");
+    if (sender !== args.sender || box.getAttribute("aria-label") !== "Write to " + args.recipient)
+      throw new Error("Sender or recipient mismatch");
+    const header = Array.from(root.querySelectorAll("a[href]")).find(a =>
+      isVisible(a) && (a.getAttribute("aria-label") || a.innerText).trim() === args.recipient &&
+      a.href.replace(/\/$/, "") === "https://www.facebook.com/" + args.threadId);
+    if (!header) return null;
+    const send = singleVisible(root, '[role=button][aria-label="Press enter to send"]:not([aria-disabled=true]):not([disabled])');
+    // Capture all conversation text preceding the editor, including unlabelled replies.
+    const range = document.createRange();
+    range.setStart(root, 0);
+    range.setEndBefore(box);
+    return {root, box, send, value:readEditableValue(box), history:range.toString()};
+  }
+
+  async function messenger(action, args) {
+    const timeout = Math.min(args.timeoutMs || 10000, 18000);
+    if (action === "messenger_get_state") {
+      return observeUntil(() => {
+        const c = chat(args);
+        return c && {ready:true, sender:args.sender, recipient:args.recipient, threadId:args.threadId,
+          hasDraft:!!c.value, sendEnabled:!!c.send};
+      }, timeout);
+    }
+    const c = chat(args);
+    if (!c || !args.text?.trim()) throw new Error("Chat unavailable or text empty");
+    const key = JSON.stringify([args.threadId, args.sender, args.recipient, args.text]);
+    if (action === "messenger_prepare_message") {
+      if (c.value || document.querySelector(composer) !== c.box)
+        throw new Error("Existing draft or ambiguous editor");
+      prepared = null;
+      await doType({selector:composer, text:args.text, clear:true, submit:false});
+      const after = chat(args);
+      if (!after || after.box !== c.box || normalizeRenderedForCompare(after.value,args.text) !== args.text ||
+          after.history !== c.history) throw new Error("Chat changed during preparation");
+      prepared = {key, history:c.history, box:c.box};
+      return {verified:true, sendEnabled:!!after.send, length:args.text.length};
+    }
+    if (args.approved !== true || !args.pendingToken || submitted.has(args.pendingToken) ||
+        prepared?.key !== key || prepared.box !== c.box || !c.send ||
+        normalizeRenderedForCompare(c.value,args.text) !== args.text || c.history !== prepared.history)
+      throw new Error("Approval, pending token, conversation or draft changed. Send blocked.");
+
+    const rows = root => Array.from(root.querySelectorAll('[aria-label*="Message sent "][aria-label*=" by You:"]'));
+    const existing = new Set(rows(c.root));
+    const norm = text => text.replace(/\s+/g, " ").trim();
+    if (norm(c.history).includes(norm(args.text)))
+      throw new Error("Potential duplicate in visible history. Review before sending.");
+    prepared = null;
+    submitted.add(args.pendingToken);
+    c.send.click();
+    try {
+      return await observeUntil(() => {
+        const current = chat(args);
+        if (!current || current.value) return null;
+        for (const row of rows(current.root)) {
+          if (existing.has(row) || !isVisible(row)) continue;
+          const time = row.getAttribute("aria-label").match(/Message sent (.+?) by You:/);
+          const bubble = row.closest('[role=row]') || row;
+          const content = Array.from(bubble.querySelectorAll('[dir=auto]')).concat(row);
+          const body = el => {
+            if (!el.querySelector("img[alt]")) return el.innerText;
+            const copy = el.cloneNode(true);
+            for (const img of copy.querySelectorAll("img[alt]")) img.replaceWith(img.alt);
+            for (const br of copy.querySelectorAll("br")) br.replaceWith(" ");
+            return copy.textContent;
+          };
+          if (time && content.some(el => norm(body(el)) === norm(args.text))) {
+            return {status:"sent", sentAt:time[1], threadId:args.threadId};
+          }
+        }
+        return null;
+      }, timeout);
+    } catch (_) {
+      return {status:"unknown", reconcile:true, retry:false};
+    }
+  }
+
   async function runSingle(action, args) {
     switch (action) {
+      case "messenger_get_state":
+      case "messenger_prepare_message":
+      case "messenger_send_verified": return messenger(action, args);
       case "snapshot": return doSnapshot(args || {});
       case "read_page": return doReadPage(args || {});
       case "click": return doClick(args || {});
@@ -555,6 +665,7 @@
     for (let i = 0; i < steps.length; i++) {
       const s = steps[i];
       const action = String(s.action || "").replace(/^browser_/, "");
+      if (action.startsWith("messenger_")) throw new Error("Use a standalone Messenger tool");
       const res = await runSingle(action, s);
       if (compactOutput) {
         if (i + 1 === steps.length || action === "snapshot" || action === "read_page") {

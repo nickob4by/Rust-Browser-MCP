@@ -1,5 +1,7 @@
 # Rust Browser MCP
 
+See [Messenger tools and local performance comparison](docs/messenger.md) for the four conversation tools, optional persistent launcher, tracker integration and reproducible WebView2 benchmark.
+
 A lightweight, native desktop web browser built in Rust (`tao` + `wry` / Microsoft Edge WebView2) with a built-in **Model Context Protocol (MCP)** server for local AI agents (Antigravity, OpenCode, Codex, Claude).
 
 - **Real Chromium Engine (WebView2)** — Full modern web compatibility (Facebook, Gmail, GitHub, SPAs, OAuth logins) in a **1.67 MB** native binary with zero Node.js or Chrome extension dependencies.

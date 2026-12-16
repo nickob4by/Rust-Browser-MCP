@@ -1,3 +1,4 @@
+pub mod messenger;
 pub mod core_tools;
 
 use serde_json::Value;
@@ -10,9 +11,9 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     pub fn default_registry() -> Self {
-        Self {
-            tools: core_tools::core_tool_definitions(),
-        }
+        let mut tools = core_tools::core_tool_definitions();
+        tools.extend(messenger::definitions());
+        Self { tools }
     }
 
     pub fn list(&self) -> &[Value] {
@@ -29,6 +30,7 @@ impl ToolRegistry {
         if !self.contains(name) {
             return Err(format!("Unknown tool: '{name}'"));
         }
+        if name.starts_with("messenger_") { return messenger::validate(name, args); }
         core_tools::validate_core_tool(name, args)
     }
 }

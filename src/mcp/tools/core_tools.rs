@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 
 use crate::core::security::assert_safe_http_url;
 
-fn tool_def(
+pub(super) fn tool_def(
     name: &str,
     description: &str,
     properties: Value,
@@ -371,6 +371,9 @@ pub fn validate_core_tool(name: &str, args: &Value) -> Result<(), String> {
                     .get("action")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| format!("Step {idx} is missing 'action'."))?;
+                if action.trim_start_matches("browser_").starts_with("messenger_") {
+                    return Err("Messenger actions must run separately.".into());
+                }
                 if action == "run_workflow" || action == "browser_run_workflow" {
                     return Err("Nested workflows are not permitted.".to_string());
                 }

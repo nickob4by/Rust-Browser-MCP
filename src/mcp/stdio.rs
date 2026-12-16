@@ -45,7 +45,7 @@ impl RpcClient {
     }
 
     pub async fn call(&mut self, tool: &str, args: Value) -> Result<RpcResponse, String> {
-        let req_id = format!("req-{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
+        let req_id = format!("req-{}-{}", std::process::id(), REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
         let req = RpcRequest {
             token: self.token.clone(),
             id: req_id,
@@ -55,7 +55,9 @@ impl RpcClient {
         let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
         line.push('\n');
 
-        // Try existing persistent connection, or reconnect once on broken pipe/EOF
+        // A lost reply cannot tell us whether a write reached the browser.
+        let replay_safe = matches!(tool, "browser_status" | "browser_list_tabs" |
+            "browser_snapshot" | "browser_read_page" | "messenger_get_state");
         for attempt in 0..2 {
             self.ensure_connected().await?;
             let (reader, writer) = self.conn.as_mut().unwrap();
@@ -65,13 +67,18 @@ impl RpcClient {
                 let mut resp_line = String::new();
                 if let Ok(n) = reader.read_line(&mut resp_line).await {
                     if n > 0 {
-                        return serde_json::from_str::<RpcResponse>(resp_line.trim())
-                            .map_err(|e| format!("invalid RPC response JSON: {e}"));
+                        if let Ok(resp) = serde_json::from_str::<RpcResponse>(resp_line.trim()) {
+                            if resp.id == req.id {
+                                return Ok(resp);
+                            }
+                        }
                     }
                 }
             }
-            // Drop stale socket and retry once
             self.conn = None;
+            if !replay_safe {
+                return Err("Outcome unknown after connection loss. No replay. Inspect the page before continuing.".into());
+            }
             if attempt == 1 {
                 return Err("RPC server closed connection without response.".to_string());
             }
@@ -103,7 +110,7 @@ pub fn run_mcp_stdio(port: u16, token: String) -> Result<(), String> {
             continue;
         }
 
-        let response = match serde_json::from_str::<Value>(trimmed) {
+        let response = match serde_json::from_str::<Value>(trimmed.trim_start_matches('\u{feff}')) {
             Ok(msg) => rt.block_on(handle_jsonrpc_message(&msg, &registry, &mut rpc_client)),
             Err(e) => Some(json!({
                 "jsonrpc": "2.0",
@@ -197,6 +204,9 @@ pub async fn handle_jsonrpc_message(
                 )),
                 Err(conn_err) => {
                     let port = rpc_client.port;
+                    if conn_err.starts_with("Outcome unknown") {
+                        return Some(tool_error_response(id, &conn_err));
+                    }
                     if tool_name == "browser_status" {
                         let status = json!({
                             "connected": false,
@@ -274,6 +284,30 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn reconnect_reads_without_replaying_writes() {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = RpcClient::new(socket.local_addr().unwrap().port(), "test".into());
+        let server = tokio::spawn(async move {
+            for expected in ["messenger_send_verified", "browser_status", "browser_status"] {
+                let (mut stream, _) = socket.accept().await.unwrap();
+                let mut line = String::new();
+                BufReader::new(&mut stream).read_line(&mut line).await.unwrap();
+                let req: RpcRequest = serde_json::from_str(&line).unwrap();
+                assert_eq!(req.tool, expected);
+                if req.args["response"] == true && req.tool == "browser_status" {
+                    let mut reply = serde_json::to_string(&RpcResponse::ok(req.id, json!({}))).unwrap();
+                    reply.push('\n');
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        assert!(client.call("messenger_send_verified", json!({})).await.unwrap_err().contains("No replay"));
+        assert!(client.call("browser_status", json!({"response":true})).await.unwrap().ok);
+        assert!(client.call("browser_status", json!({"response":true})).await.unwrap().ok);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn handles_initialize_ping_and_tools_list() {
         let reg = ToolRegistry::default_registry();
         let mut client = RpcClient::new(18790, "tok".to_string());
@@ -304,7 +338,7 @@ mod tests {
         .await
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 26);
 
         // Notification returns None
         let notif = handle_jsonrpc_message(

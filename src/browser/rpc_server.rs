@@ -60,6 +60,22 @@ async fn handle_client(stream: TcpStream, expected_token: String, proxy: EventLo
             Ok(req) => {
                 if !constant_time_eq(&req.token, &expected_token) {
                     RpcResponse::err(req.id, "Unauthorized: invalid local RPC token.")
+                } else if req.tool.starts_with("messenger_") {
+                    use crate::mcp::tools::messenger;
+                    if let Err(e) = messenger::validate(&req.tool, &req.args) {
+                        RpcResponse::err(req.id, e)
+                    } else if req.tool == "messenger_open_chat" {
+                        let url = messenger::thread_url(req.args["threadId"].as_str().unwrap());
+                        let nav = dispatch_single(format!("{}-nav", req.id), "browser_navigate".into(),
+                            json!({"tabId":req.args["tabId"], "url":url, "waitUntil":"domcontentloaded"}), &proxy).await;
+                        if nav.ok {
+                            dispatch_single(req.id, "messenger_get_state".into(), req.args, &proxy).await
+                        } else {
+                            RpcResponse::err(req.id, nav.error.unwrap_or_default())
+                        }
+                    } else {
+                        dispatch_single(req.id, req.tool, req.args, &proxy).await
+                    }
                 } else if req.tool == "browser_run_workflow" {
                     execute_workflow(req, &proxy).await
                 } else if (req.tool == "browser_navigate" || req.tool == "browser_open_tab")
