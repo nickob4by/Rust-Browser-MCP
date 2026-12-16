@@ -3,6 +3,7 @@
 A lightweight, native desktop web browser built in Rust (`tao` + `wry` / Microsoft Edge WebView2) with a built-in **Model Context Protocol (MCP)** server for local AI agents (Antigravity, OpenCode, Codex, Claude).
 
 - **Real Chromium Engine (WebView2)** — Full modern web compatibility (Facebook, Gmail, GitHub, SPAs, OAuth logins) in a **1.67 MB** native binary with zero Node.js or Chrome extension dependencies.
+- **Smart Login Pop-Up** — Automatically detects login, 2FA, and CAPTCHA screens, pops the browser window to the foreground on that tab with a floating **Done · Resume AI** banner, pauses AI while you sign in, and resumes seamlessly once you're done.
 - **Persistent Login Tabs** — Log in once inside a browser tab and stay logged in across restarts (`%LOCALAPPDATA%\RustBrowserMCP\profile`).
 - **22 Core MCP Tools + Extensible Toolpack Registry** — Tabs, navigation (`waitUntil: "complete" | "domcontentloaded" | "selector"`), compact scoped snapshots (`[ref=e1]`), page reading, form filling, native PNG screenshots, and multi-step `browser_run_workflow` with automatic intra-page DOM batching.
 - **Built-In Safety Guardrails** — Strict `http(s)` URL validation, zero arbitrary JS `eval`, password value masking, **Take Over / Resume AI**, **Read-Only** mode, domain denylist/allowlist (`~/.rust-browser-mcp/policy.json`), and an instant **Stop AI** kill switch.
@@ -70,6 +71,7 @@ Open a tab and sign in to Facebook or any other sites you want your agents to wo
 - `rust-browser-mcp --mcp-stdio` — Run as a JSON-RPC 2.0 MCP server over `stdin`/`stdout`.
 - `--port <PORT>` — Override the local RPC bridge port (or set `RUST_BROWSER_MCP_PORT`).
 - `--profile <PATH>` — Override the persistent WebView2 user profile directory.
+- `--no-auto-login-popup` — Disable automatic window pop-up when a login/2FA/CAPTCHA screen is detected.
 - `--print-token` — Print the local 256-bit RPC auth token path/value.
 
 ## Adding Custom Toolpacks

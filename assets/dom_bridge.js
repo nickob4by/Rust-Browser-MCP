@@ -398,8 +398,155 @@
     }
   }
 
+  const HUD_HOST_ID = "__rbm_login_hud__";
+
+  function detectAuthWall() {
+    try {
+      const href = location.href || "";
+      const path = (location.pathname || "").toLowerCase();
+      const host = (location.hostname || "").toLowerCase();
+
+      // 1. CAPTCHA / anti-bot challenge
+      const captchaEl = document.querySelector(
+        "iframe[src*='recaptcha'], iframe[src*='hcaptcha'], iframe[src*='turnstile'], .g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey]"
+      );
+      if (captchaEl && isVisible(captchaEl)) {
+        return { authRequired: true, kind: "captcha", url: href, title: document.title || "" };
+      }
+
+      // 2. 2FA / OTP verification
+      const otpInput = document.querySelector(
+        "input[autocomplete='one-time-code'], input[name*='otp' i], input[name*='2fa' i], input[name*='totp' i], input[id*='approvals_code' i]"
+      );
+      const is2faUrl = /\/(checkpoint|two[-_]?factor|2fa|mfa|verify|challenge)\b/i.test(path);
+      if ((otpInput && isVisible(otpInput)) || (is2faUrl && document.querySelector("input[type='text'], input[type='tel'], input[type='number']"))) {
+        return { authRequired: true, kind: "2fa", url: href, title: document.title || "" };
+      }
+
+      // 3. Password login form
+      const pwInputs = Array.from(document.querySelectorAll("input[type='password'], input[autocomplete='current-password']")).filter(isVisible);
+      const isSettingsPage = /\/(settings|account|profile|preferences|change[-_]?password|security)\b/i.test(path);
+      const isAuthHost =
+        host === "accounts.google.com" ||
+        host === "login.microsoftonline.com" ||
+        host === "login.live.com" ||
+        host === "appleid.apple.com" ||
+        host === "auth0.com" ||
+        host.endsWith(".auth0.com");
+      const isAuthPath = /\/(login|signin|sign-in|log-in|auth|oauth|sso|session)\b/i.test(path);
+
+      if (pwInputs.length > 0 && (!isSettingsPage || isAuthPath || isAuthHost)) {
+        return { authRequired: true, kind: "login", url: href, title: document.title || "" };
+      }
+
+      // 4. Multi-step OAuth / email-first login screens (e.g. Google/Microsoft/SSO)
+      if (isAuthHost || isAuthPath) {
+        const idInput = document.querySelector(
+          "input[type='email'], input[name='email' i], input[name='username' i], input[name='identifier' i], input[autocomplete='username']"
+        );
+        if (idInput && isVisible(idInput)) {
+          return { authRequired: true, kind: "login", url: href, title: document.title || "" };
+        }
+      }
+    } catch (_) {}
+    return { authRequired: false };
+  }
+
+  function hideLoginHud() {
+    const existing = document.getElementById(HUD_HOST_ID);
+    if (existing) existing.remove();
+  }
+
+  function showLoginHud(opts) {
+    hideLoginHud();
+    const kind = (opts && opts.kind) || "login";
+    const reason = (opts && opts.reason) || (
+      kind === "2fa"
+        ? "2FA / verification required — complete below"
+        : kind === "captcha"
+        ? "Human verification required — complete below"
+        : "Login required — sign in below"
+    );
+
+    const host = document.createElement("div");
+    host.id = HUD_HOST_ID;
+    host.style.cssText = "position:fixed;inset:0;z-index:2147483647;pointer-events:none;";
+    const shadow = host.attachShadow({ mode: "closed" });
+
+    const style = document.createElement("style");
+    style.textContent =
+      ".frame{position:fixed;inset:0;pointer-events:none;box-shadow:inset 0 0 0 3px rgba(245,158,11,0.9),inset 0 0 18px 2px rgba(245,158,11,0.22);}" +
+      ".wrap{position:fixed;top:12px;inset-inline:12px;display:flex;justify-content:center;pointer-events:none;}" +
+      ".pill{display:inline-flex;align-items:center;gap:10px;padding:7px 12px 7px 14px;border-radius:999px;" +
+      "background:rgba(20,22,32,0.96);border:1px solid rgba(245,158,11,0.8);box-shadow:0 6px 20px rgba(0,0,0,0.35);" +
+      "color:#f8fafc;font:600 12.5px/1.3 'Segoe UI',system-ui,sans-serif;pointer-events:auto;}" +
+      ".dot{width:9px;height:9px;border-radius:50%;background:#fbbf24;box-shadow:0 0 0 3px rgba(251,191,36,0.25);flex-shrink:0;}" +
+      ".msg{max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}" +
+      ".btn{border-radius:999px;padding:4px 11px;font:650 11.5px/1.2 'Segoe UI',system-ui,sans-serif;cursor:pointer;}" +
+      ".done{border:1px solid rgba(52,211,153,0.8);background:rgba(6,95,70,0.85);color:#d1fae5;}" +
+      ".done:hover{background:rgba(4,120,87,0.95);}" +
+      ".stop{border:1px solid rgba(244,63,94,0.65);background:rgba(136,19,55,0.6);color:#fecdd3;}" +
+      ".stop:hover{background:rgba(159,18,57,0.8);}";
+
+    const frame = document.createElement("div");
+    frame.className = "frame";
+
+    const wrap = document.createElement("div");
+    wrap.className = "wrap";
+
+    const pill = document.createElement("div");
+    pill.className = "pill";
+
+    const dot = document.createElement("span");
+    dot.className = "dot";
+
+    const msg = document.createElement("span");
+    msg.className = "msg";
+    msg.textContent = reason;
+
+    const doneBtn = document.createElement("button");
+    doneBtn.type = "button";
+    doneBtn.className = "btn done";
+    doneBtn.textContent = "Done · Resume AI";
+    doneBtn.addEventListener("click", () => {
+      hideLoginHud();
+      postIpc({ type: "hud_resume" });
+    });
+
+    const stopBtn = document.createElement("button");
+    stopBtn.type = "button";
+    stopBtn.className = "btn stop";
+    stopBtn.textContent = "Stop AI";
+    stopBtn.addEventListener("click", () => {
+      hideLoginHud();
+      postIpc({ type: "hud_stop" });
+    });
+
+    pill.append(dot, msg, doneBtn, stopBtn);
+    wrap.appendChild(pill);
+    shadow.append(style, frame, wrap);
+    (document.documentElement || document.body).appendChild(host);
+  }
+
+  let authReportedForUrl = "";
+  function checkAndReportAuth() {
+    const res = detectAuthWall();
+    if (res.authRequired && authReportedForUrl !== res.url) {
+      authReportedForUrl = res.url;
+      postIpc({
+        type: "auth_required",
+        kind: res.kind,
+        url: res.url,
+        title: res.title
+      });
+    }
+  }
+
   function notifyDomReady() {
     postIpc({ type: "dom_ready", url: location.href });
+    checkAndReportAuth();
+    // Re-check once after SPA hydration for React/JS login forms
+    setTimeout(checkAndReportAuth, 450);
   }
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", notifyDomReady, { once: true });
@@ -408,7 +555,7 @@
   }
 
   Object.defineProperty(window, "__rustBrowserMcp", {
-    value: Object.freeze({ dispatch }),
+    value: Object.freeze({ dispatch, showLoginHud, hideLoginHud, detectAuthWall }),
     writable: false,
     configurable: false
   });

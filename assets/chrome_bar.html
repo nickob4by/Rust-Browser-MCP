@@ -71,6 +71,8 @@
     flex-shrink: 0;
   }
   .tab.ai .tab-badge { background: var(--accent); }
+  .tab.auth-needed { border-color: rgba(245,158,11,0.65); }
+  .tab.auth-needed .tab-badge { background: var(--amber); box-shadow: 0 0 0 2px rgba(245,158,11,0.28); }
   .tab-title {
     overflow: hidden;
     text-overflow: ellipsis;
@@ -257,8 +259,9 @@
     existing.forEach((el) => el.remove());
 
     for (const tab of state.tabs || []) {
+      const needsAuth = state.takeoverActive && state.takeoverTabId === tab.tabId;
       const el = document.createElement("div");
-      el.className = "tab" + (tab.active ? " active" : "") + (tab.isAiTab ? " ai" : "");
+      el.className = "tab" + (tab.active ? " active" : "") + (tab.isAiTab ? " ai" : "") + (needsAuth ? " auth-needed" : "");
       el.title = tab.url || tab.title || "Tab";
       el.addEventListener("click", () => send("switch_tab", { tabId: tab.tabId }));
 
@@ -294,7 +297,7 @@
     statusText.textContent = state.killSwitch
       ? "AI Stopped"
       : state.takeoverActive
-      ? "Take Over"
+      ? (state.takeoverKind ? "Login Needed" : "Take Over")
       : state.readOnly
       ? "Read-Only"
       : `MCP :${state.port}`;

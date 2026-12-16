@@ -35,6 +35,19 @@ pub struct TabEntry {
     pub loading: bool,
 }
 
+pub enum DomIpcSignal {
+    None,
+    AuthRequired {
+        tab_id: u64,
+        kind: String,
+        url: String,
+    },
+    HudResume {
+        tab_id: u64,
+    },
+    HudStop,
+}
+
 struct LoadWaiter {
     id: String,
     payload: Value,
@@ -310,9 +323,29 @@ impl TabManager {
         }
     }
 
-    pub fn handle_dom_ipc(&mut self, tab_id: u64, body: &str) {
+    pub fn show_login_hud(&self, tab_id: u64, kind: &str, reason: &str) {
+        if let Some(tab) = self.get(tab_id) {
+            let payload = serde_json::json!({ "kind": kind, "reason": reason });
+            if let Ok(json_str) = serde_json::to_string(&payload) {
+                let script = format!(
+                    "window.__rustBrowserMcp && window.__rustBrowserMcp.showLoginHud({json_str});"
+                );
+                let _ = tab.webview.evaluate_script(&script);
+            }
+        }
+    }
+
+    pub fn hide_all_login_huds(&self) {
+        for tab in &self.tabs {
+            let _ = tab.webview.evaluate_script(
+                "window.__rustBrowserMcp && window.__rustBrowserMcp.hideLoginHud();",
+            );
+        }
+    }
+
+    pub fn handle_dom_ipc(&mut self, tab_id: u64, body: &str) -> DomIpcSignal {
         let Ok(msg) = serde_json::from_str::<Value>(body) else {
-            return;
+            return DomIpcSignal::None;
         };
         let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if msg_type == "dom_ready" {
@@ -321,13 +354,32 @@ impl TabManager {
                     let _ = w.reply.send(RpcResponse::ok(w.id, w.payload));
                 }
             }
-            return;
+            return DomIpcSignal::None;
+        }
+        if msg_type == "auth_required" {
+            let kind = msg
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("login")
+                .to_string();
+            let url = msg
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            return DomIpcSignal::AuthRequired { tab_id, kind, url };
+        }
+        if msg_type == "hud_resume" {
+            return DomIpcSignal::HudResume { tab_id };
+        }
+        if msg_type == "hud_stop" {
+            return DomIpcSignal::HudStop;
         }
         if msg_type != "dom_result" {
-            return;
+            return DomIpcSignal::None;
         }
         let Some(req_id) = msg.get("requestId").and_then(|v| v.as_str()) else {
-            return;
+            return DomIpcSignal::None;
         };
         if let Some(tx) = self.pending_dom.remove(req_id) {
             let ok = msg.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -343,6 +395,7 @@ impl TabManager {
                 let _ = tx.send(RpcResponse::err(req_id, err));
             }
         }
+        DomIpcSignal::None
     }
 }
 

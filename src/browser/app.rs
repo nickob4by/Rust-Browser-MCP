@@ -1,9 +1,11 @@
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::WindowBuilder;
+use tao::window::{UserAttentionType, WindowBuilder};
 use tokio::sync::oneshot;
 use wry::{WebContext, WebView, WebViewBuilder};
 
@@ -14,7 +16,7 @@ use crate::core::security::{
 
 use super::rpc_server::run_rpc_server;
 use super::screenshot::capture_png_response;
-use super::tabs::{chrome_bar_bounds, TabManager};
+use super::tabs::{chrome_bar_bounds, DomIpcSignal, TabManager};
 
 const CHROME_BAR_HTML: &str = include_str!("../../assets/chrome_bar.html");
 const DEFAULT_HOME_URL: &str = "https://www.google.com";
@@ -46,21 +48,57 @@ pub enum BrowserEvent {
 struct GuardrailState {
     takeover_active: bool,
     takeover_reason: Option<String>,
+    takeover_tab_id: Option<u64>,
+    takeover_kind: Option<String>,
+    auto_login_popup: bool,
+    resume_grace_until: HashMap<u64, Instant>,
     read_only: bool,
     kill_switch: bool,
     policy: DomainPolicy,
 }
 
 impl GuardrailState {
-    fn new() -> Self {
+    fn new(auto_login_popup: bool) -> Self {
         Self {
             takeover_active: false,
             takeover_reason: None,
+            takeover_tab_id: None,
+            takeover_kind: None,
+            auto_login_popup,
+            resume_grace_until: HashMap::new(),
             read_only: false,
             kill_switch: false,
             policy: DomainPolicy::load_default(),
         }
     }
+
+    fn in_resume_grace(&self, tab_id: u64) -> bool {
+        self.resume_grace_until
+            .get(&tab_id)
+            .map(|until| Instant::now() < *until)
+            .unwrap_or(false)
+    }
+
+    fn clear_takeover(&mut self, grace_tab_id: Option<u64>) {
+        let tid = grace_tab_id.or(self.takeover_tab_id);
+        if let Some(t) = tid {
+            self.resume_grace_until
+                .insert(t, Instant::now() + Duration::from_secs(10));
+        }
+        self.takeover_active = false;
+        self.takeover_reason = None;
+        self.takeover_tab_id = None;
+        self.takeover_kind = None;
+    }
+}
+
+fn bring_window_to_front(window: &tao::window::Window) {
+    window.set_minimized(false);
+    window.set_visible(true);
+    window.set_always_on_top(true);
+    window.set_always_on_top(false);
+    window.set_focus();
+    window.request_user_attention(Some(UserAttentionType::Informational));
 }
 
 fn is_mutating_tool(tool: &str) -> bool {
@@ -82,7 +120,12 @@ fn is_mutating_tool(tool: &str) -> bool {
     )
 }
 
-pub fn run_browser(port: u16, token: String, profile_dir: PathBuf) -> Result<(), String> {
+pub fn run_browser(
+    port: u16,
+    token: String,
+    profile_dir: PathBuf,
+    auto_login_popup: bool,
+) -> Result<(), String> {
     std::fs::create_dir_all(&profile_dir)
         .map_err(|e| format!("Failed to create profile dir {}: {e}", profile_dir.display()))?;
 
@@ -108,7 +151,7 @@ pub fn run_browser(port: u16, token: String, profile_dir: PathBuf) -> Result<(),
         .map_err(|e| format!("Failed to build chrome bar WebView: {e}"))?;
 
     let mut tab_manager = TabManager::new();
-    let mut guardrails = GuardrailState::new();
+    let mut guardrails = GuardrailState::new(auto_login_popup);
 
     // Open initial user login tab
     let _ = tab_manager.open_tab(
@@ -166,7 +209,45 @@ pub fn run_browser(port: u16, token: String, profile_dir: PathBuf) -> Result<(),
                     push_chrome_state(&chrome_webview, &tab_manager, &guardrails, port);
                 }
                 BrowserEvent::DomIpc { tab_id, body } => {
-                    tab_manager.handle_dom_ipc(tab_id, &body);
+                    match tab_manager.handle_dom_ipc(tab_id, &body) {
+                        DomIpcSignal::None => {}
+                        DomIpcSignal::AuthRequired { tab_id, kind, url } => {
+                            if guardrails.auto_login_popup
+                                && !guardrails.takeover_active
+                                && !guardrails.kill_switch
+                                && !guardrails.in_resume_grace(tab_id)
+                            {
+                                let host = url::Url::parse(&url)
+                                    .ok()
+                                    .and_then(|u| u.host_str().map(|s| s.to_string()))
+                                    .unwrap_or_else(|| "this site".to_string());
+                                let reason = match kind.as_str() {
+                                    "2fa" => format!("2FA verification required on {host} — complete below"),
+                                    "captcha" => format!("Human verification required on {host} — complete below"),
+                                    _ => format!("Login required on {host} — sign in below"),
+                                };
+                                guardrails.takeover_active = true;
+                                guardrails.takeover_reason = Some(reason.clone());
+                                guardrails.takeover_tab_id = Some(tab_id);
+                                guardrails.takeover_kind = Some(kind.clone());
+                                let _ = tab_manager.switch_tab(tab_id);
+                                bring_window_to_front(&window);
+                                tab_manager.show_login_hud(tab_id, &kind, &reason);
+                                push_chrome_state(&chrome_webview, &tab_manager, &guardrails, port);
+                            }
+                        }
+                        DomIpcSignal::HudResume { tab_id } => {
+                            guardrails.clear_takeover(Some(tab_id));
+                            tab_manager.hide_all_login_huds();
+                            push_chrome_state(&chrome_webview, &tab_manager, &guardrails, port);
+                        }
+                        DomIpcSignal::HudStop => {
+                            guardrails.kill_switch = true;
+                            guardrails.clear_takeover(None);
+                            tab_manager.hide_all_login_huds();
+                            push_chrome_state(&chrome_webview, &tab_manager, &guardrails, port);
+                        }
+                    }
                 }
                 BrowserEvent::TabTitleChanged { tab_id, title } => {
                     tab_manager.on_title_changed(tab_id, title);
@@ -218,6 +299,8 @@ fn push_chrome_state(
         "tabs": tab_manager.summaries(),
         "activeUrl": tab_manager.active_url(),
         "takeoverActive": guardrails.takeover_active,
+        "takeoverTabId": guardrails.takeover_tab_id,
+        "takeoverKind": guardrails.takeover_kind,
         "readOnly": guardrails.read_only,
         "killSwitch": guardrails.kill_switch,
         "port": port,
@@ -309,9 +392,16 @@ fn handle_chrome_ui(
             }
         }
         "toggle_takeover" => {
-            guardrails.takeover_active = !guardrails.takeover_active;
-            if !guardrails.takeover_active {
-                guardrails.takeover_reason = None;
+            if guardrails.takeover_active {
+                guardrails.clear_takeover(None);
+                tab_manager.hide_all_login_huds();
+            } else {
+                guardrails.takeover_active = true;
+                guardrails.takeover_tab_id = tab_manager.active_tab_id();
+                guardrails.takeover_reason = Some("Manual Take Over active".to_string());
+                if let Some(tid) = guardrails.takeover_tab_id {
+                    tab_manager.show_login_hud(tid, "takeover", "Your Turn · AI Paused — click Done when ready");
+                }
             }
         }
         "toggle_readonly" => {
@@ -373,6 +463,9 @@ fn handle_rpc_tool(
                 "killSwitch": guardrails.kill_switch,
                 "takeoverActive": guardrails.takeover_active,
                 "takeoverReason": guardrails.takeover_reason,
+                "takeoverTabId": guardrails.takeover_tab_id,
+                "takeoverKind": guardrails.takeover_kind,
+                "autoLoginPopup": guardrails.auto_login_popup,
                 "readOnly": guardrails.read_only,
                 "policyMode": policy_mode,
                 "aiTabCount": tab_manager.ai_tab_count(),
@@ -388,32 +481,56 @@ fn handle_rpc_tool(
         let reason = args
             .get("reason")
             .and_then(|v| v.as_str())
-            .unwrap_or("Human input required (login, 2FA, or CAPTCHA).")
+            .unwrap_or("Login or human input required — sign in below, then click 'Done · Resume AI'.")
             .to_string();
-        if !guardrails.takeover_active {
-            guardrails.takeover_active = true;
-            guardrails.takeover_reason = Some(reason.clone());
-            let _ = reply.send(RpcResponse::ok(
-                id,
-                json!({
-                    "status": "waiting_for_user",
-                    "takeoverActive": true,
-                    "reason": reason,
-                    "message": "AI paused. Ask the user to complete their action in Rust Browser MCP and click 'Resume AI'."
-                }),
-            ));
-            return true;
+
+        let target_tab_id = if let Some(raw_url) = args.get("url").and_then(|v| v.as_str()) {
+            let url = match assert_safe_http_url(raw_url) {
+                Ok(u) => u,
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, e));
+                    return false;
+                }
+            };
+            if let Err(e) = guardrails.policy.check_url(&url) {
+                let _ = reply.send(RpcResponse::err(id, e));
+                return false;
+            }
+            match tab_manager.open_tab(window, web_context, proxy.clone(), url.as_str(), true, false) {
+                Ok(tid) => Some(tid),
+                Err(e) => {
+                    let _ = reply.send(RpcResponse::err(id, e));
+                    return false;
+                }
+            }
         } else {
-            let _ = reply.send(RpcResponse::ok(
-                id,
-                json!({
-                    "status": "waiting_for_user",
-                    "takeoverActive": true,
-                    "reason": guardrails.takeover_reason
-                }),
-            ));
-            return false;
+            args.get("tabId")
+                .and_then(|v| v.as_u64())
+                .or_else(|| tab_manager.active_tab_id())
+        };
+
+        if let Some(tid) = target_tab_id {
+            let _ = tab_manager.switch_tab(tid);
+            tab_manager.show_login_hud(tid, "login", &reason);
         }
+        bring_window_to_front(window);
+
+        guardrails.takeover_active = true;
+        guardrails.takeover_reason = Some(reason.clone());
+        guardrails.takeover_tab_id = target_tab_id;
+        guardrails.takeover_kind = Some("login".to_string());
+
+        let _ = reply.send(RpcResponse::ok(
+            id,
+            json!({
+                "status": "waiting_for_user",
+                "takeoverActive": true,
+                "tabId": target_tab_id,
+                "reason": reason,
+                "message": "Browser popped up to the foreground for human login. Ask the user to sign in and click 'Done · Resume AI', then check browser_status."
+            }),
+        ));
+        return true;
     }
 
     // Enforce safety guardrails

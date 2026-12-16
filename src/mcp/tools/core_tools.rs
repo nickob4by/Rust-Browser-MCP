@@ -42,9 +42,11 @@ pub fn core_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "browser_request_takeover",
-            "Pause AI automation so the user can manually complete login, 2FA, or CAPTCHA in the browser, then click 'Resume AI'.",
+            "Pop the browser window to the foreground, focus or open the login tab, and pause AI automation so the user can manually sign in, complete 2FA, or solve a CAPTCHA, then click 'Done · Resume AI'.",
             json!({
-                "reason": { "type": "string", "maxLength": 300, "description": "Short explanation shown to the user." }
+                "tabId": tab_id,
+                "url": { "type": "string", "description": "Optional http(s) login URL to open in a focused tab." },
+                "reason": { "type": "string", "maxLength": 300, "description": "Short explanation shown in the floating HUD." }
             }),
             &[],
             false,
@@ -306,6 +308,11 @@ pub fn validate_core_tool(name: &str, args: &Value) -> Result<(), String> {
                 .ok_or_else(|| "url must be a non-empty string.".to_string())?;
             assert_safe_http_url(url)?;
         }
+        "browser_request_takeover" => {
+            if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
+                assert_safe_http_url(url)?;
+            }
+        }
         "browser_switch_tab" => {
             if args.get("tabId").and_then(|v| v.as_u64()).is_none() {
                 return Err("tabId (positive integer) is required.".to_string());
@@ -388,6 +395,8 @@ mod tests {
     fn validates_core_tool_arguments() {
         assert!(validate_core_tool("browser_open_tab", &json!({ "url": "https://example.com" })).is_ok());
         assert!(validate_core_tool("browser_open_tab", &json!({ "url": "javascript:alert(1)" })).is_err());
+        assert!(validate_core_tool("browser_request_takeover", &json!({ "url": "https://facebook.com/login" })).is_ok());
+        assert!(validate_core_tool("browser_request_takeover", &json!({ "url": "file:///etc/passwd" })).is_err());
         assert!(validate_core_tool("browser_click", &json!({})).is_err());
         assert!(validate_core_tool("browser_click", &json!({ "ref": "e1" })).is_ok());
         assert!(validate_core_tool("browser_run_workflow", &json!({ "steps": [] })).is_err());

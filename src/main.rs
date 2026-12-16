@@ -11,6 +11,7 @@ fn main() {
 
     let mut mcp_stdio = false;
     let mut print_token = false;
+    let mut auto_login_popup = true;
     let mut port_override: Option<u16> = None;
     let mut profile_override: Option<PathBuf> = None;
 
@@ -19,6 +20,7 @@ fn main() {
         match args[i].as_str() {
             "--mcp-stdio" => mcp_stdio = true,
             "--print-token" => print_token = true,
+            "--no-auto-login-popup" => auto_login_popup = false,
             "--port" => {
                 if let Some(val) = args.get(i + 1) {
                     match val.parse::<u16>() {
@@ -39,7 +41,7 @@ fn main() {
             }
             "-h" | "--help" => {
                 println!(
-                    "Rust Browser MCP v{}\n\nUsage:\n  rust-browser-mcp [OPTIONS]\n\nOptions:\n  --mcp-stdio        Run as a JSON-RPC 2.0 MCP server over stdin/stdout\n  --port <PORT>      Local loopback RPC port (default: 18790)\n  --profile <PATH>   Persistent WebView2 profile directory\n  --print-token      Print local RPC token and exit\n  -h, --help         Show this help",
+                    "Rust Browser MCP v{}\n\nUsage:\n  rust-browser-mcp [OPTIONS]\n\nOptions:\n  --mcp-stdio            Run as a JSON-RPC 2.0 MCP server over stdin/stdout\n  --port <PORT>          Local loopback RPC port (default: 18790)\n  --profile <PATH>       Persistent WebView2 profile directory\n  --no-auto-login-popup  Disable automatic window pop-up on login/2FA screens\n  --print-token          Print local RPC token and exit\n  -h, --help             Show this help",
                     env!("CARGO_PKG_VERSION")
                 );
                 return;
@@ -75,7 +77,7 @@ fn main() {
         }
     } else {
         let profile_dir = profile_override.unwrap_or_else(default_profile_dir);
-        if let Err(e) = browser::app::run_browser(port, token, profile_dir) {
+        if let Err(e) = browser::app::run_browser(port, token, profile_dir, auto_login_popup) {
             eprintln!("[rust-browser-mcp] browser failed: {e}");
             std::process::exit(1);
         }
