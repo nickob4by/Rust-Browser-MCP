@@ -1,0 +1,366 @@
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::HashMap;
+use tao::dpi::{LogicalPosition, LogicalSize};
+use tao::event_loop::EventLoopProxy;
+use tao::window::Window;
+use tokio::sync::oneshot;
+use wry::{PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
+
+use crate::core::protocol::RpcResponse;
+
+use super::app::BrowserEvent;
+
+pub const CHROME_BAR_HEIGHT: f64 = 76.0;
+pub const DEFAULT_AI_TAB_CAP: usize = 5;
+const DOM_BRIDGE_JS: &str = include_str!("../../assets/dom_bridge.js");
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabSummary {
+    pub tab_id: u64,
+    pub title: String,
+    pub url: String,
+    pub active: bool,
+    pub is_ai_tab: bool,
+    pub loading: bool,
+}
+
+pub struct TabEntry {
+    pub id: u64,
+    pub webview: WebView,
+    pub url: String,
+    pub title: String,
+    pub is_ai_tab: bool,
+    pub loading: bool,
+}
+
+struct LoadWaiter {
+    id: String,
+    payload: Value,
+    reply: oneshot::Sender<RpcResponse>,
+}
+
+pub struct TabManager {
+    tabs: Vec<TabEntry>,
+    next_id: u64,
+    active_tab_id: Option<u64>,
+    ai_tab_cap: usize,
+    pending_dom: HashMap<String, oneshot::Sender<RpcResponse>>,
+    pending_load: HashMap<u64, Vec<LoadWaiter>>,
+    pending_dcl: HashMap<u64, Vec<LoadWaiter>>,
+}
+
+impl TabManager {
+    pub fn new() -> Self {
+        Self {
+            tabs: Vec::new(),
+            next_id: 1,
+            active_tab_id: None,
+            ai_tab_cap: DEFAULT_AI_TAB_CAP,
+            pending_dom: HashMap::new(),
+            pending_load: HashMap::new(),
+            pending_dcl: HashMap::new(),
+        }
+    }
+
+    pub fn open_tab(
+        &mut self,
+        window: &Window,
+        web_context: &mut WebContext,
+        proxy: EventLoopProxy<BrowserEvent>,
+        url: &str,
+        make_active: bool,
+        is_ai_tab: bool,
+    ) -> Result<u64, String> {
+        // Enforce AI tab cap by closing the oldest AI tab if exceeded
+        if is_ai_tab {
+            let ai_ids: Vec<u64> = self
+                .tabs
+                .iter()
+                .filter(|t| t.is_ai_tab)
+                .map(|t| t.id)
+                .collect();
+            if ai_ids.len() >= self.ai_tab_cap {
+                if let Some(&oldest) = ai_ids.first() {
+                    let _ = self.close_tab(oldest);
+                }
+            }
+        }
+
+        let tab_id = self.next_id;
+        self.next_id += 1;
+
+        let bounds = content_bounds(window);
+        let ipc_proxy = proxy.clone();
+        let title_proxy = proxy.clone();
+        let load_proxy = proxy.clone();
+
+        let webview = WebViewBuilder::with_web_context(web_context)
+            .with_url(url)
+            .with_bounds(bounds)
+            .with_visible(make_active || self.active_tab_id.is_none())
+            .with_initialization_script(DOM_BRIDGE_JS)
+            .with_devtools(true)
+            .with_document_title_changed_handler(move |title| {
+                let _ = title_proxy.send_event(BrowserEvent::TabTitleChanged { tab_id, title });
+            })
+            .with_on_page_load_handler(move |event, loaded_url| {
+                let finished = matches!(event, PageLoadEvent::Finished);
+                let _ = load_proxy.send_event(BrowserEvent::TabPageLoad {
+                    tab_id,
+                    url: loaded_url,
+                    finished,
+                });
+            })
+            .with_ipc_handler(move |req| {
+                let body = req.into_body();
+                let _ = ipc_proxy.send_event(BrowserEvent::DomIpc { tab_id, body });
+            })
+            .build_as_child(window)
+            .map_err(|e| format!("Failed to create tab WebView: {e}"))?;
+
+        let entry = TabEntry {
+            id: tab_id,
+            webview,
+            url: url.to_string(),
+            title: url.to_string(),
+            is_ai_tab,
+            loading: true,
+        };
+        self.tabs.push(entry);
+
+        if make_active || self.active_tab_id.is_none() {
+            self.switch_tab(tab_id)?;
+        }
+
+        Ok(tab_id)
+    }
+
+    pub fn switch_tab(&mut self, tab_id: u64) -> Result<(), String> {
+        if !self.tabs.iter().any(|t| t.id == tab_id) {
+            return Err(format!("Tab {tab_id} not found."));
+        }
+        self.active_tab_id = Some(tab_id);
+        for tab in &self.tabs {
+            let _ = tab.webview.set_visible(tab.id == tab_id);
+        }
+        Ok(())
+    }
+
+    pub fn close_tab(&mut self, tab_id: u64) -> Result<bool, String> {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return Err(format!("Tab {tab_id} not found."));
+        };
+        self.tabs.remove(pos);
+        self.pending_load.remove(&tab_id);
+        self.pending_dcl.remove(&tab_id);
+
+        if self.active_tab_id == Some(tab_id) {
+            self.active_tab_id = self
+                .tabs
+                .get(pos.saturating_sub(1))
+                .or_else(|| self.tabs.first())
+                .map(|t| t.id);
+            if let Some(new_active) = self.active_tab_id {
+                let _ = self.switch_tab(new_active);
+            }
+        }
+        Ok(self.tabs.is_empty())
+    }
+
+    pub fn resize_all(&self, window: &Window) {
+        let bounds = content_bounds(window);
+        for tab in &self.tabs {
+            let _ = tab.webview.set_bounds(bounds);
+        }
+    }
+
+    pub fn active_tab_id(&self) -> Option<u64> {
+        self.active_tab_id
+    }
+
+    pub fn resolve_tab_id(&self, requested: Option<u64>) -> Result<u64, String> {
+        match requested {
+            Some(id) => {
+                if self.tabs.iter().any(|t| t.id == id) {
+                    Ok(id)
+                } else {
+                    Err(format!("Tab {id} not found."))
+                }
+            }
+            None => self
+                .active_tab_id
+                .ok_or_else(|| "No active tab is open.".to_string()),
+        }
+    }
+
+    pub fn get(&self, tab_id: u64) -> Option<&TabEntry> {
+        self.tabs.iter().find(|t| t.id == tab_id)
+    }
+
+    pub fn get_mut(&mut self, tab_id: u64) -> Option<&mut TabEntry> {
+        self.tabs.iter_mut().find(|t| t.id == tab_id)
+    }
+
+    pub fn active_url(&self) -> String {
+        self.active_tab_id
+            .and_then(|id| self.get(id))
+            .map(|t| t.url.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn summaries(&self) -> Vec<TabSummary> {
+        self.tabs
+            .iter()
+            .map(|t| TabSummary {
+                tab_id: t.id,
+                title: t.title.clone(),
+                url: t.url.clone(),
+                active: self.active_tab_id == Some(t.id),
+                is_ai_tab: t.is_ai_tab,
+                loading: t.loading,
+            })
+            .collect()
+    }
+
+    pub fn ai_tab_count(&self) -> usize {
+        self.tabs.iter().filter(|t| t.is_ai_tab).count()
+    }
+
+    pub fn ai_tab_cap(&self) -> usize {
+        self.ai_tab_cap
+    }
+
+    pub fn on_title_changed(&mut self, tab_id: u64, title: String) {
+        if let Some(tab) = self.get_mut(tab_id) {
+            if !title.trim().is_empty() {
+                tab.title = title;
+            }
+        }
+    }
+
+    pub fn on_page_load(&mut self, tab_id: u64, url: String, finished: bool) {
+        if let Some(tab) = self.get_mut(tab_id) {
+            if !url.is_empty() {
+                tab.url = url;
+            }
+            tab.loading = !finished;
+        }
+        if finished {
+            if let Some(waiters) = self.pending_load.remove(&tab_id) {
+                for w in waiters {
+                    let _ = w.reply.send(RpcResponse::ok(w.id, w.payload));
+                }
+            }
+        }
+    }
+
+    pub fn register_load_waiter(
+        &mut self,
+        tab_id: u64,
+        id: String,
+        payload: Value,
+        reply: oneshot::Sender<RpcResponse>,
+    ) {
+        self.pending_load
+            .entry(tab_id)
+            .or_default()
+            .push(LoadWaiter { id, payload, reply });
+    }
+
+    pub fn register_dcl_waiter(
+        &mut self,
+        tab_id: u64,
+        id: String,
+        payload: Value,
+        reply: oneshot::Sender<RpcResponse>,
+    ) {
+        self.pending_dcl
+            .entry(tab_id)
+            .or_default()
+            .push(LoadWaiter { id, payload, reply });
+    }
+
+    pub fn dispatch_dom_action(
+        &mut self,
+        tab_id: u64,
+        request_id: String,
+        action: &str,
+        args: &Value,
+        reply: oneshot::Sender<RpcResponse>,
+    ) {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            let _ = reply.send(RpcResponse::err(request_id, format!("Tab {tab_id} not found.")));
+            return;
+        };
+
+        let req_id_json = serde_json::to_string(&request_id).unwrap_or_else(|_| "\"\"".to_string());
+        let action_json = serde_json::to_string(action).unwrap_or_else(|_| "\"\"".to_string());
+        let args_json = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
+        let script = format!(
+            "window.__rustBrowserMcp && window.__rustBrowserMcp.dispatch({req_id_json}, {action_json}, {args_json});"
+        );
+
+        self.pending_dom.insert(request_id.clone(), reply);
+        if let Err(e) = self.tabs[pos].webview.evaluate_script(&script) {
+            if let Some(tx) = self.pending_dom.remove(&request_id) {
+                let _ = tx.send(RpcResponse::err(request_id, format!("Failed to dispatch DOM action: {e}")));
+            }
+        }
+    }
+
+    pub fn handle_dom_ipc(&mut self, tab_id: u64, body: &str) {
+        let Ok(msg) = serde_json::from_str::<Value>(body) else {
+            return;
+        };
+        let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if msg_type == "dom_ready" {
+            if let Some(waiters) = self.pending_dcl.remove(&tab_id) {
+                for w in waiters {
+                    let _ = w.reply.send(RpcResponse::ok(w.id, w.payload));
+                }
+            }
+            return;
+        }
+        if msg_type != "dom_result" {
+            return;
+        }
+        let Some(req_id) = msg.get("requestId").and_then(|v| v.as_str()) else {
+            return;
+        };
+        if let Some(tx) = self.pending_dom.remove(req_id) {
+            let ok = msg.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            if ok {
+                let res = msg.get("result").cloned().unwrap_or(Value::Null);
+                let _ = tx.send(RpcResponse::ok(req_id, res));
+            } else {
+                let err = msg
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Unknown DOM error")
+                    .to_string();
+                let _ = tx.send(RpcResponse::err(req_id, err));
+            }
+        }
+    }
+}
+
+pub fn content_bounds(window: &Window) -> Rect {
+    let scale = window.scale_factor();
+    let logical = window.inner_size().to_logical::<f64>(scale);
+    let height = (logical.height - CHROME_BAR_HEIGHT).max(1.0);
+    Rect {
+        position: LogicalPosition::new(0.0, CHROME_BAR_HEIGHT).into(),
+        size: LogicalSize::new(logical.width.max(1.0), height).into(),
+    }
+}
+
+pub fn chrome_bar_bounds(window: &Window) -> Rect {
+    let scale = window.scale_factor();
+    let logical = window.inner_size().to_logical::<f64>(scale);
+    Rect {
+        position: LogicalPosition::new(0.0, 0.0).into(),
+        size: LogicalSize::new(logical.width.max(1.0), CHROME_BAR_HEIGHT).into(),
+    }
+}

@@ -1,0 +1,211 @@
+{
+  "timestamp": "2026-12-16T08:35:15",
+  "warmups": 3,
+  "samples": 20,
+  "rustBrowserMcp": {
+    "coldStart": {
+      "medianMs": 37.7,
+      "p95Ms": 40.17,
+      "meanMs": 80.29,
+      "minMs": 36.24,
+      "maxMs": 249.82
+    },
+    "toolsListBytes": 12345,
+    "toolCount": 22,
+    "binarySizeMb": 1.69,
+    "browserTreeRamMb": 489.3,
+    "browserProcessCount": 8,
+    "mcpStdioRamMb": 11.1,
+    "tools": {
+      "browser_status": {
+        "medianMs": 0.25,
+        "p95Ms": 0.38,
+        "meanMs": 0.27,
+        "minMs": 0.22,
+        "maxMs": 0.39,
+        "responseBytes": 435,
+        "estTokens": 109
+      },
+      "browser_list_tabs": {
+        "medianMs": 0.2,
+        "p95Ms": 0.24,
+        "meanMs": 0.22,
+        "minMs": 0.18,
+        "maxMs": 0.51,
+        "responseBytes": 359,
+        "estTokens": 90
+      },
+      "snapshot_small": {
+        "medianMs": 0.61,
+        "p95Ms": 0.8,
+        "meanMs": 0.64,
+        "minMs": 0.52,
+        "maxMs": 0.83,
+        "responseBytes": 366,
+        "estTokens": 92
+      },
+      "read_page_small": {
+        "medianMs": 0.49,
+        "p95Ms": 0.59,
+        "meanMs": 0.51,
+        "minMs": 0.45,
+        "maxMs": 0.77,
+        "responseBytes": 346,
+        "estTokens": 86
+      },
+      "fill_form": {
+        "medianMs": 3.7,
+        "p95Ms": 6.84,
+        "meanMs": 4.09,
+        "minMs": 2.51,
+        "maxMs": 7.02,
+        "responseBytes": 321,
+        "estTokens": 80
+      },
+      "snapshot_large_10k": {
+        "medianMs": 2.2,
+        "p95Ms": 3.84,
+        "meanMs": 2.41,
+        "minMs": 1.63,
+        "maxMs": 3.87,
+        "responseBytes": 8006,
+        "estTokens": 2002
+      },
+      "browser_screenshot": {
+        "medianMs": 90.69,
+        "p95Ms": 117.11,
+        "meanMs": 95.12,
+        "minMs": 74.21,
+        "maxMs": 119.22,
+        "responseBytes": 131391
+      },
+      "workflow_nav_read": {
+        "medianMs": 19.04,
+        "p95Ms": 22.36,
+        "meanMs": 19.84,
+        "minMs": 18.22,
+        "maxMs": 22.99,
+        "responseBytes": 658,
+        "estTokens": 164
+      },
+      "workflow_dom_batch_3": {
+        "medianMs": 1.7,
+        "p95Ms": 2.86,
+        "meanMs": 1.9,
+        "minMs": 1.28,
+        "maxMs": 2.88,
+        "responseBytes": 436,
+        "estTokens": 109
+      },
+      "workflow_slow_early": {
+        "medianMs": 28.72,
+        "p95Ms": 39.15,
+        "meanMs": 30.81,
+        "minMs": 20.01,
+        "maxMs": 39.77,
+        "responseBytes": 486,
+        "estTokens": 122
+      }
+    }
+  },
+  "chromeExtension": {
+    "coldStart": {
+      "medianMs": 138.49,
+      "p95Ms": 140.75,
+      "meanMs": 136.1,
+      "minMs": 129.29,
+      "maxMs": 141.83
+    },
+    "toolsListBytes": 28733,
+    "toolCount": 38,
+    "chromeTotalRamMb": 1523.5,
+    "chromeProcessCount": 23,
+    "mcpStdioRamMb": 60.3,
+    "tools": {
+      "browser_status": {
+        "medianMs": 3.8,
+        "p95Ms": 6.1,
+        "meanMs": 4.02,
+        "minMs": 2.64,
+        "maxMs": 6.6,
+        "responseBytes": 915,
+        "estTokens": 229
+      },
+      "browser_list_tabs": {
+        "medianMs": 11.74,
+        "p95Ms": 15.43,
+        "meanMs": 12.03,
+        "minMs": 10.12,
+        "maxMs": 16.2,
+        "responseBytes": 311,
+        "estTokens": 78
+      },
+      "snapshot_small": {
+        "medianMs": 14.51,
+        "p95Ms": 17.66,
+        "meanMs": 13.98,
+        "minMs": 9.18,
+        "maxMs": 19.57,
+        "responseBytes": 373,
+        "estTokens": 93
+      },
+      "read_page_small": {
+        "medianMs": 10.21,
+        "p95Ms": 12.57,
+        "meanMs": 10.56,
+        "minMs": 8.66,
+        "maxMs": 13.14,
+        "responseBytes": 401,
+        "estTokens": 100
+      },
+      "fill_form": {
+        "medianMs": 14.24,
+        "p95Ms": 21.66,
+        "meanMs": 15.48,
+        "minMs": 12.18,
+        "maxMs": 22.82,
+        "responseBytes": 330,
+        "estTokens": 82
+      },
+      "snapshot_large_10k": {
+        "medianMs": 16.7,
+        "p95Ms": 28.38,
+        "meanMs": 20.95,
+        "minMs": 11.62,
+        "maxMs": 89.9,
+        "responseBytes": 9128,
+        "estTokens": 2282
+      },
+      "browser_screenshot": {
+        "error": "Tool browser_screenshot returned isError=true: Error: Either the '<all_urls>' or 'activeTab' permission is required."
+      },
+      "workflow_nav_read": {
+        "medianMs": 65.35,
+        "p95Ms": 71.41,
+        "meanMs": 69.9,
+        "minMs": 53.82,
+        "maxMs": 125.46,
+        "responseBytes": 877,
+        "estTokens": 219
+      },
+      "workflow_dom_batch_3": {
+        "medianMs": 27.5,
+        "p95Ms": 39.55,
+        "meanMs": 27.77,
+        "minMs": 17.43,
+        "maxMs": 46.34,
+        "responseBytes": 665,
+        "estTokens": 166
+      },
+      "workflow_slow_early": {
+        "medianMs": 54.38,
+        "p95Ms": 66.4,
+        "meanMs": 57.97,
+        "minMs": 53.34,
+        "maxMs": 66.41,
+        "responseBytes": 711,
+        "estTokens": 178
+      }
+    }
+  }
+}
