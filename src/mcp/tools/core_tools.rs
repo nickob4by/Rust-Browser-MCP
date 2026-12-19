@@ -171,26 +171,32 @@ pub fn core_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "browser_click",
-            "Click (or double-click) an interactive element by snapshot ref or CSS selector.",
+            "Click (or double-click) an interactive element by snapshot ref or CSS selector. Set autoSnapshot: true to return an updated compact snapshot (auto-scoped to any open listbox/dialog) in the same round-trip.",
             json!({
                 "tabId": tab_id,
                 "ref": el_ref,
                 "selector": css,
-                "doubleClick": { "type": "boolean", "description": "Dispatch a double-click (dblclick) event (default: false)." }
+                "doubleClick": { "type": "boolean", "description": "Dispatch a double-click (dblclick) event (default: false)." },
+                "autoSnapshot": { "type": "boolean", "description": "Return a compact snapshot after the action (auto-scoped to open listbox/dialog)." },
+                "snapshotScope": { "type": "string", "maxLength": 512, "description": "Optional CSS scope selector for autoSnapshot." },
+                "snapshotMaxElements": { "type": "integer", "minimum": 10, "maximum": 500 }
             }),
             &[],
             false,
         ),
         tool_def(
             "browser_type",
-            "Type text into an input, textarea, or contenteditable element by ref or CSS selector.",
+            "Type text into an input, textarea, or contenteditable element by ref or CSS selector. Set autoSnapshot: true to return an updated compact snapshot in the same round-trip.",
             json!({
                 "tabId": tab_id,
                 "ref": el_ref,
                 "selector": css,
                 "text": { "type": "string", "maxLength": 20000 },
                 "clear": { "type": "boolean", "description": "Clear existing value first (default: true)." },
-                "submit": { "type": "boolean", "description": "Press Enter / submit form after typing (default: false)." }
+                "submit": { "type": "boolean", "description": "Press Enter / submit form after typing (default: false)." },
+                "autoSnapshot": { "type": "boolean", "description": "Return a compact snapshot after the action (auto-scoped to open listbox/dialog)." },
+                "snapshotScope": { "type": "string", "maxLength": 512, "description": "Optional CSS scope selector for autoSnapshot." },
+                "snapshotMaxElements": { "type": "integer", "minimum": 10, "maximum": 500 }
             }),
             &["text"],
             false,
@@ -223,13 +229,16 @@ pub fn core_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "browser_select",
-            "Select an option in a <select> dropdown by value or visible label.",
+            "Select an option in a <select> dropdown by value or visible label. Set autoSnapshot: true to return an updated compact snapshot in the same round-trip.",
             json!({
                 "tabId": tab_id,
                 "ref": el_ref,
                 "selector": css,
                 "value": { "type": "string" },
-                "label": { "type": "string" }
+                "label": { "type": "string" },
+                "autoSnapshot": { "type": "boolean", "description": "Return a compact snapshot after the action (auto-scoped to open listbox/dialog)." },
+                "snapshotScope": { "type": "string", "maxLength": 512, "description": "Optional CSS scope selector for autoSnapshot." },
+                "snapshotMaxElements": { "type": "integer", "minimum": 10, "maximum": 500 }
             }),
             &[],
             false,

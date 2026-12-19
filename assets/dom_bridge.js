@@ -227,6 +227,28 @@
     };
   }
 
+  function detectOverlayScope() {
+    for (const sel of ["[role='listbox']", "[role='dialog']", "dialog[open]"]) {
+      const matches = Array.from(document.querySelectorAll(sel));
+      for (let i = matches.length - 1; i >= 0; i--) {
+        if (isVisible(matches[i])) return sel;
+      }
+    }
+    return undefined;
+  }
+
+  function maybeAutoSnapshot(args, result) {
+    if (!args || args.autoSnapshot !== true) return result;
+    const scope = args.snapshotScope ? String(args.snapshotScope) : detectOverlayScope();
+    const maxElements = args.snapshotMaxElements ? Number(args.snapshotMaxElements) : 60;
+    try {
+      result.snapshot = doSnapshot({ compact: true, maxElements, selector: scope });
+    } catch (e) {
+      result.snapshotError = e && e.message ? e.message : String(e);
+    }
+    return result;
+  }
+
   function doClick(args) {
     const el = resolveTarget(args);
     const doubleClick = args.doubleClick === true;
@@ -255,13 +277,13 @@
       fireClickCycle(2);
       el.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true, clientX: cx, clientY: cy, detail: 2, view: window }));
     }
-    return {
+    return maybeAutoSnapshot(args, {
       clicked: true,
       doubleClick,
       tag: el.tagName.toLowerCase(),
       label: cleanText(el.getAttribute("aria-label") || el.innerText || el.value, 80),
       url: location.href
-    };
+    });
   }
 
   function normalizeLineEndings(str) {
@@ -501,12 +523,12 @@
       }
     }
 
-    return {
+    return maybeAutoSnapshot(args, {
       typed: true,
       verified: true,
       masked: isPassword,
       valueLength: actual.length
-    };
+    });
   }
 
   async function doFillForm(args) {
@@ -543,7 +565,7 @@
     }
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
-    return { selectedValue: el.value };
+    return maybeAutoSnapshot(args, { selectedValue: el.value });
   }
 
   function doHover(args) {
