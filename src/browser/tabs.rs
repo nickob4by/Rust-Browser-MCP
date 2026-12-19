@@ -13,7 +13,7 @@ use crate::core::protocol::RpcResponse;
 use super::app::BrowserEvent;
 
 pub const CHROME_BAR_HEIGHT: f64 = 76.0;
-pub const DEFAULT_AI_TAB_CAP: usize = 5;
+pub const DEFAULT_AI_TAB_CAP: usize = 2;
 #[cfg(feature = "local-fixture")]
 const DOM_BRIDGE_JS: &str = concat!("const RBM_CHAT_ORIGIN = 'http://127.0.0.1:18786';\n",include_str!("../../assets/dom_bridge.js"));
 #[cfg(not(feature = "local-fixture"))]
@@ -118,7 +118,7 @@ impl TabManager {
         make_active: bool,
         is_ai_tab: bool,
     ) -> Result<u64, String> {
-        // Enforce AI tab cap by closing the oldest AI tab if exceeded
+        // Enforce AI tab cap by closing the oldest inactive AI tab first
         if is_ai_tab {
             let ai_ids: Vec<u64> = self
                 .tabs
@@ -127,8 +127,12 @@ impl TabManager {
                 .map(|t| t.id)
                 .collect();
             if ai_ids.len() >= self.ai_tab_cap {
-                if let Some(&oldest) = ai_ids.first() {
-                    let _ = self.close_tab(oldest);
+                let oldest_inactive = ai_ids
+                    .iter()
+                    .copied()
+                    .find(|id| Some(*id) != self.active_tab_id);
+                if let Some(evict_id) = oldest_inactive.or_else(|| ai_ids.first().copied()) {
+                    let _ = self.close_tab(evict_id);
                 }
             }
         }
