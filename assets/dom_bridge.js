@@ -428,59 +428,56 @@
     const expectedValue = clear ? text : cleanBefore + text;
 
     if (el.isContentEditable) {
-      const insertViaFallbacks = (collapseToEnd) => {
-        setSelectionInside(el, collapseToEnd);
-        const pasteHandled = dispatchPlainTextPaste(el, text);
-        const afterPaste = normalizeRenderedForCompare(readEditableValue(el), expectedValue);
-        if (!pasteHandled || afterPaste !== expectedValue) {
-          setSelectionInside(el, collapseToEnd);
-          document.execCommand("insertText", false, text);
+      const settle = async (fn) => {
+        fn();
+        await waitForReconciliation();
+        await new Promise((resolve) => setTimeout(resolve, 140));
+        if (!el.isConnected) {
+          el = resolveTarget(args);
         }
-        const afterExec = normalizeRenderedForCompare(readEditableValue(el), expectedValue);
-        if (afterExec !== expectedValue) {
-          // Last-resort fallback for editors that reject both synthetic paste and execCommand
-          setSelectionInside(el, collapseToEnd);
-          const bi = new InputEvent("beforeinput", {
-            bubbles: true,
-            cancelable: true,
-            inputType: "insertText",
-            data: text
-          });
-          const notCancelled = el.dispatchEvent(bi);
-          if (notCancelled && !bi.defaultPrevented) {
-            if (clear) {
-              el.textContent = text;
-            } else {
-              el.textContent = cleanBefore + text;
-            }
-          }
-          el.dispatchEvent(new InputEvent("input", {
-            bubbles: true,
-            inputType: "insertText",
-            data: text
-          }));
-        }
+        return normalizeRenderedForCompare(readEditableValue(el), expectedValue) === expectedValue;
       };
-
-      if (clear) {
-        setSelectionInside(el, false);
-        if (text.length === 0) {
-          const delEv = new InputEvent("beforeinput", {
-            bubbles: true,
-            cancelable: true,
-            inputType: "deleteContentBackward"
-          });
-          const notCancelled = el.dispatchEvent(delEv);
-          if (notCancelled && !delEv.defaultPrevented) {
-            document.execCommand("delete", false);
-          }
-        } else {
-          insertViaFallbacks(false);
+      if (clear && text.length === 0) {
+        const cleared = await settle(() => {
+          setSelectionInside(el, false);
+          document.execCommand("delete", false);
+        });
+        if (!cleared) {
+          el.textContent = "";
+          el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+          await waitForReconciliation();
         }
       } else {
-        setSelectionInside(el, true);
-        if (text.length > 0) {
-          insertViaFallbacks(true);
+        const collapse = !clear;
+        let ok = await settle(() => {
+          setSelectionInside(el, collapse);
+          document.execCommand("insertText", false, text);
+        });
+        if (!ok) {
+          ok = await settle(() => {
+            setSelectionInside(el, collapse);
+            dispatchPlainTextPaste(el, text);
+          });
+        }
+        if (!ok) {
+          await settle(() => {
+            setSelectionInside(el, collapse);
+            const bi = new InputEvent("beforeinput", {
+              bubbles: true,
+              cancelable: true,
+              inputType: "insertText",
+              data: text
+            });
+            const notCancelled = el.dispatchEvent(bi);
+            if (notCancelled && !bi.defaultPrevented) {
+              el.textContent = clear ? text : cleanBefore + text;
+              el.dispatchEvent(new InputEvent("input", {
+                bubbles: true,
+                inputType: "insertText",
+                data: text
+              }));
+            }
+          });
         }
       }
     } else {

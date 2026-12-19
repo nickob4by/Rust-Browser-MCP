@@ -45,6 +45,8 @@ pub struct TabEntry {
     pub title: String,
     pub is_ai_tab: bool,
     pub loading: bool,
+    #[cfg(target_os = "linux")]
+    pub pending_upload: super::upload::PendingUploadQueue,
 }
 
 pub enum DomIpcSignal {
@@ -76,9 +78,12 @@ pub struct TabManager {
     pending_dom: HashMap<String, oneshot::Sender<RpcResponse>>,
     pending_load: HashMap<u64, Vec<LoadWaiter>>,
     pending_dcl: HashMap<u64, Vec<LoadWaiter>>,
+    #[cfg(target_os = "linux")]
+    gtk_container: gtk::Fixed,
 }
 
 impl TabManager {
+    #[cfg(not(target_os = "linux"))]
     pub fn new(downloads_dir: PathBuf) -> Self {
         Self {
             tabs: Vec::new(),
@@ -90,6 +95,22 @@ impl TabManager {
             pending_dom: HashMap::new(),
             pending_load: HashMap::new(),
             pending_dcl: HashMap::new(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn new(downloads_dir: PathBuf, gtk_container: gtk::Fixed) -> Self {
+        Self {
+            tabs: Vec::new(),
+            next_id: 1,
+            active_tab_id: None,
+            ai_tab_cap: DEFAULT_AI_TAB_CAP,
+            downloads_dir,
+            recent_downloads: Vec::new(),
+            pending_dom: HashMap::new(),
+            pending_load: HashMap::new(),
+            pending_dcl: HashMap::new(),
+            gtk_container,
         }
     }
 
@@ -148,7 +169,7 @@ impl TabManager {
         let new_win_proxy = proxy.clone();
         let dl_dir = self.downloads_dir.clone();
 
-        let webview = WebViewBuilder::with_web_context(web_context)
+        let builder = WebViewBuilder::with_web_context(web_context)
             .with_url(url)
             .with_bounds(bounds)
             .with_visible(make_active || self.active_tab_id.is_none())
@@ -191,9 +212,23 @@ impl TabManager {
                     url,
                 });
                 false
-            })
+            });
+
+        #[cfg(not(target_os = "linux"))]
+        let webview = builder
             .build_as_child(window)
             .map_err(|e| format!("Failed to create tab WebView: {e}"))?;
+
+        #[cfg(target_os = "linux")]
+        let (webview, pending_upload) = {
+            use wry::WebViewBuilderExtUnix;
+            let webview = builder
+                .build_gtk(&self.gtk_container)
+                .map_err(|e| format!("Failed to create tab WebView: {e}"))?;
+            let queue = super::upload::new_pending_upload_queue();
+            super::upload::attach_file_chooser_handler(&webview, queue.clone());
+            (webview, queue)
+        };
 
         let entry = TabEntry {
             id: tab_id,
@@ -202,6 +237,8 @@ impl TabManager {
             title: url.to_string(),
             is_ai_tab,
             loading: true,
+            #[cfg(target_os = "linux")]
+            pending_upload,
         };
         self.tabs.push(entry);
 

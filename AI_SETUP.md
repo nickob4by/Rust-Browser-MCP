@@ -2,8 +2,9 @@
 
 This document is written for AI coding agents (Antigravity, Claude, OpenCode, Codex, Cursor, etc.) to automatically install, build, configure, and verify **Rust Browser MCP** on the user's machine.
 
-## 1. Prerequisites Check (Windows)
+## 1. Prerequisites Check
 
+### Windows
 Verify Rust and Microsoft Edge WebView2 Runtime are installed:
 
 ```powershell
@@ -14,6 +15,17 @@ Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017
 
 - If `rustc`/`cargo` is missing, instruct the user to install Rust via `https://rustup.rs/` (or `winget install Rustlang.Rustup`).
 - WebView2 Runtime is pre-installed on Windows 10/11. If missing, install the Evergreen WebView2 Runtime from Microsoft.
+
+### Arch Linux (Wayland & X11)
+Install the GTK3 + WebKitGTK 4.1 system dependencies required by `tao` and `wry`:
+
+```bash
+sudo pacman -S --needed base-devel pkgconf gtk3 webkit2gtk-4.1 libsoup3
+```
+
+If `rustc`/`cargo` is missing, install Rust via `sudo pacman -S --needed rustup` (then `rustup default stable`) or `https://rustup.rs/`.
+
+> On Linux, `Rust-Browser-MCP` embeds its tabs inside a `gtk::Fixed` container (`build_gtk`), so it runs natively on both **Wayland** (Hyprland, Sway, GNOME, KDE) and **X11**. Sessions persist in `~/.local/share/RustBrowserMCP/profile`, and the local RPC token in `~/.rust-browser-mcp/token` is created with `0600` permissions.
 
 ## 2. Clone, Test, and Build
 

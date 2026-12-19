@@ -152,21 +152,46 @@ pub fn run_browser(
         .build(&event_loop)
         .map_err(|e| format!("Failed to create window: {e}"))?;
 
+    #[cfg(target_os = "linux")]
+    let gtk_container = {
+        use gtk::prelude::*;
+        use tao::platform::unix::WindowExtUnix;
+        let fixed = gtk::Fixed::new();
+        let vbox = window
+            .default_vbox()
+            .ok_or_else(|| "Failed to access GTK default vbox for window.".to_string())?;
+        vbox.pack_start(&fixed, true, true, 0);
+        fixed.show_all();
+        fixed
+    };
+
     let mut web_context = WebContext::new(Some(profile_dir.clone()));
 
     let chrome_proxy = proxy.clone();
-    let chrome_webview = WebViewBuilder::with_web_context(&mut web_context)
+    let chrome_builder = WebViewBuilder::with_web_context(&mut web_context)
         .with_html(CHROME_BAR_HTML)
         .with_bounds(chrome_bar_bounds(&window))
         .with_ipc_handler(move |req| {
             let _ = chrome_proxy.send_event(BrowserEvent::ChromeUi(req.into_body()));
-        })
+        });
+    #[cfg(not(target_os = "linux"))]
+    let chrome_webview = chrome_builder
         .build_as_child(&window)
         .map_err(|e| format!("Failed to build chrome bar WebView: {e}"))?;
+    #[cfg(target_os = "linux")]
+    let chrome_webview = {
+        use wry::WebViewBuilderExtUnix;
+        chrome_builder
+            .build_gtk(&gtk_container)
+            .map_err(|e| format!("Failed to build chrome bar WebView: {e}"))?
+    };
 
     let downloads_dir = default_downloads_dir();
     let _ = std::fs::create_dir_all(&downloads_dir);
+    #[cfg(not(target_os = "linux"))]
     let mut tab_manager = TabManager::new(downloads_dir);
+    #[cfg(target_os = "linux")]
+    let mut tab_manager = TabManager::new(downloads_dir, gtk_container.clone());
     let mut guardrails = GuardrailState::new(auto_login_popup);
 
     // Open initial user login tab
@@ -497,7 +522,13 @@ fn handle_rpc_tool(
             id,
             json!({
                 "connected": true,
-                "engine": "rust-webview2",
+                "engine": if cfg!(target_os = "windows") {
+                    "rust-webview2"
+                } else if cfg!(target_os = "linux") {
+                    "rust-webkitgtk"
+                } else {
+                    "rust-wkwebview"
+                },
                 "rpcPort": port,
                 "killSwitch": guardrails.kill_switch,
                 "takeoverActive": guardrails.takeover_active,
@@ -833,7 +864,18 @@ fn handle_rpc_tool(
                         .collect()
                 })
                 .unwrap_or_default();
+            #[cfg(not(target_os = "linux"))]
             upload_files_response(&tab.webview, id, tid, selector, files, reply);
+            #[cfg(target_os = "linux")]
+            upload_files_response(
+                &tab.webview,
+                &tab.pending_upload,
+                id,
+                tid,
+                selector,
+                files,
+                reply,
+            );
             false
         }
         "messenger_get_state"

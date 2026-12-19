@@ -39,7 +39,17 @@ Measured head-to-head on Windows against identical loopback HTTP fixtures over r
 
 ### 1. Build
 
+**Windows:**
 ```powershell
+git clone https://github.com/nickob4by/Rust-Browser-MCP.git
+cd Rust-Browser-MCP
+cargo test
+cargo build --release
+```
+
+**Arch Linux (Wayland & X11):**
+```bash
+sudo pacman -S --needed base-devel pkgconf gtk3 webkit2gtk-4.1 libsoup3
 git clone https://github.com/nickob4by/Rust-Browser-MCP.git
 cd Rust-Browser-MCP
 cargo test
@@ -48,11 +58,17 @@ cargo build --release
 
 ### 2. Launch the Browser
 
+**Windows:**
 ```powershell
 .\target\release\rust-browser-mcp.exe
 ```
 
-Open a tab and sign in to Facebook or any other sites you want your agents to work with.
+**Linux:**
+```bash
+./target/release/rust-browser-mcp
+```
+
+Open a tab and sign in to Facebook or any other sites you want your agents to work with. Sessions persist in `%LOCALAPPDATA%\RustBrowserMCP\profile` (Windows) or `~/.local/share/RustBrowserMCP/profile` (Linux).
 
 ### 3. Connect Your AI Agent (MCP Stdio Config)
 
@@ -60,12 +76,13 @@ Open a tab and sign in to Facebook or any other sites you want your agents to wo
 {
   "mcpServers": {
     "rust-browser-mcp": {
-      "command": "D:/Rust-Browser-MCP/target/release/rust-browser-mcp.exe",
+      "command": "/path/to/Rust-Browser-MCP/target/release/rust-browser-mcp",
       "args": ["--mcp-stdio"]
     }
   }
 }
 ```
+*(On Windows, use `rust-browser-mcp.exe`, e.g., `"D:/Rust-Browser-MCP/target/release/rust-browser-mcp.exe"`.)*
 
 ## CLI Options
 

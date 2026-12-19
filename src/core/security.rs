@@ -174,6 +174,11 @@ pub fn resolve_or_create_token() -> Result<(String, String), String> {
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create config dir: {e}"))?;
     fs::write(&token_path, format!("{hex}\n"))
         .map_err(|e| format!("Failed to write token file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600));
+    }
 
     Ok((hex, token_path.display().to_string()))
 }

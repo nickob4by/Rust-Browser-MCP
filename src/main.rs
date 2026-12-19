@@ -43,7 +43,7 @@ fn main() {
             }
             "-h" | "--help" => {
                 println!(
-                    "Rust Browser MCP v{}\n\nUsage:\n  rust-browser-mcp [OPTIONS]\n\nOptions:\n  --mcp-stdio            Run as a JSON-RPC 2.0 MCP server over stdin/stdout\n  --port <PORT>          Local loopback RPC port (default: 18790)\n  --profile <PATH>       Persistent WebView2 profile directory\n  --no-auto-login-popup  Disable automatic window pop-up on login/2FA screens\n  --print-token          Print local RPC token and exit\n  -h, --help             Show this help",
+                    "Rust Browser MCP v{}\n\nUsage:\n  rust-browser-mcp [OPTIONS]\n\nOptions:\n  --mcp-stdio            Run as a JSON-RPC 2.0 MCP server over stdin/stdout\n  --port <PORT>          Local loopback RPC port (default: 18790)\n  --profile <PATH>       Persistent browser profile directory\n  --no-auto-login-popup  Disable automatic window pop-up on login/2FA screens\n  --print-token          Print local RPC token and exit\n  -h, --help             Show this help",
                     env!("CARGO_PKG_VERSION")
                 );
                 return;

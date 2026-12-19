@@ -1722,13 +1722,16 @@ name = "rust-browser-mcp"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "cairo-rs",
  "dirs",
  "getrandom 0.2.17",
+ "gtk",
  "serde",
  "serde_json",
  "tao",
  "tokio",
  "url",
+ "webkit2gtk",
  "webview2-com",
  "windows",
  "windows-core",

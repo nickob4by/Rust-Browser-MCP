@@ -183,7 +183,92 @@ pub fn capture_png_response(
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+pub fn capture_png_response(
+    webview: &WebView,
+    id: String,
+    tab_id: u64,
+    url: String,
+    reply: oneshot::Sender<RpcResponse>,
+) {
+    use base64::Engine;
+    use cairo::{Context, Format, ImageSurface};
+    use gtk::prelude::WidgetExt;
+    use webkit2gtk::{SnapshotOptions, SnapshotRegion, WebViewExt};
+    use wry::WebViewExtUnix;
+
+    let wk = webview.webview();
+    let width = wk.allocated_width().max(1);
+    let height = wk.allocated_height().max(1);
+    let scale = wk.scale_factor().max(1);
+
+    let reply_cell = std::rc::Rc::new(std::cell::RefCell::new(Some((id, reply))));
+    wk.snapshot(
+        SnapshotRegion::Visible,
+        SnapshotOptions::NONE,
+        None::<&gtk::gio::Cancellable>,
+        move |res| {
+            let Some((req_id, tx)) = reply_cell.borrow_mut().take() else {
+                return;
+            };
+            let surface = match res {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = tx.send(RpcResponse::err(
+                        req_id,
+                        format!("WebKitGTK snapshot failed: {e}"),
+                    ));
+                    return;
+                }
+            };
+
+            let encode_result: Result<String, String> = (|| {
+                let img = match ImageSurface::try_from(surface.clone()) {
+                    Ok(img) => img,
+                    Err(_) => {
+                        let target = ImageSurface::create(
+                            Format::ARgb32,
+                            width.saturating_mul(scale),
+                            height.saturating_mul(scale),
+                        )
+                        .map_err(|e| format!("Failed to create Cairo image surface: {e}"))?;
+                        let cr = Context::new(&target)
+                            .map_err(|e| format!("Failed to create Cairo context: {e}"))?;
+                        cr.set_source_surface(&surface, 0.0, 0.0)
+                            .map_err(|e| format!("Failed to set Cairo source surface: {e}"))?;
+                        cr.paint()
+                            .map_err(|e| format!("Failed to paint snapshot surface: {e}"))?;
+                        target
+                    }
+                };
+
+                let mut png_bytes = Vec::new();
+                img.write_to_png(&mut png_bytes)
+                    .map_err(|e| format!("Failed to encode screenshot as PNG: {e}"))?;
+                Ok(base64::engine::general_purpose::STANDARD.encode(&png_bytes))
+            })();
+
+            match encode_result {
+                Ok(b64) => {
+                    let _ = tx.send(RpcResponse::ok(
+                        req_id,
+                        json!({
+                            "tabId": tab_id,
+                            "url": url,
+                            "mimeType": "image/png",
+                            "data": b64
+                        }),
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(RpcResponse::err(req_id, e));
+                }
+            }
+        },
+    );
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn capture_png_response(
     _webview: &WebView,
     id: String,
@@ -193,6 +278,6 @@ pub fn capture_png_response(
 ) {
     let _ = reply.send(RpcResponse::err(
         id,
-        "Screenshots are currently supported on Windows WebView2.",
+        "Screenshots are currently supported on Windows WebView2 and Linux WebKitGTK.",
     ));
 }
