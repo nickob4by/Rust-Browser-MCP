@@ -14,6 +14,9 @@
     "[role='checkbox']",
     "[role='radio']",
     "[role='switch']",
+    "[role='combobox']",
+    "[role='option']",
+    "[role='listbox']",
     "[contenteditable='true']",
     "[contenteditable='']"
   ].join(",");
@@ -29,11 +32,23 @@
   function isVisible(el) {
     if (!el || !(el instanceof Element)) return false;
     const style = window.getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) {
+    if (style.display === "none" || style.visibility === "hidden") {
       return false;
     }
     const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
+    if (parseFloat(style.opacity) > 0 && rect.width > 0 && rect.height > 0) {
+      return true;
+    }
+    // Modern UI libraries visually hide native radio/checkbox inputs behind styled labels.
+    if (el instanceof HTMLInputElement && (el.type === "radio" || el.type === "checkbox")) {
+      const target = (el.labels && el.labels[0]) || el.parentElement;
+      if (target && target !== el) {
+        const tStyle = window.getComputedStyle(target);
+        const tRect = target.getBoundingClientRect();
+        return tStyle.display !== "none" && tStyle.visibility !== "hidden" && parseFloat(tStyle.opacity) > 0 && tRect.width > 0 && tRect.height > 0;
+      }
+    }
+    return false;
   }
 
   function cleanText(str, maxLen) {
@@ -78,6 +93,8 @@
       throw new Error(`Snapshot scope selector "${args.selector}" not found.`);
     }
 
+    // Clear previous refs globally so scoped snapshots never collide with earlier refs.
+    document.querySelectorAll("[data-rbm-ref]").forEach((el) => el.removeAttribute("data-rbm-ref"));
     refCounter = 0;
     const nodes = Array.from(root.querySelectorAll(INTERACTIVE_SELECTOR));
     const elements = [];
@@ -104,8 +121,10 @@
       );
 
       if (compact) {
+        const role = el.getAttribute("role");
         let line = `${ref} ${tag}`;
         if (type) line += `[${type}]`;
+        else if (role) line += `[role=${role}]`;
         if (label) line += ` "${label}"`;
         if (tag === "a" && el.getAttribute("href")) {
           line += ` -> ${cleanText(el.getAttribute("href"), 140)}`;
@@ -119,6 +138,9 @@
             line += ` val="${cleanText(el.value, 80)}"`;
           }
         }
+        if (el.hasAttribute("aria-expanded")) line += ` [expanded=${el.getAttribute("aria-expanded")}]`;
+        if (el.hasAttribute("aria-selected")) line += ` [selected=${el.getAttribute("aria-selected")}]`;
+        if (el.hasAttribute("aria-checked")) line += ` [checked=${el.getAttribute("aria-checked")}]`;
         if (el.disabled) line += " [disabled]";
         elements.push(line);
       } else {
@@ -174,6 +196,16 @@
   }
 
   function doReadPage(args) {
+    if (document.contentType === "application/pdf") {
+      return {
+        url: location.href,
+        title: document.title || "PDF Document",
+        isPdf: true,
+        text: "[PDF document rendered in WebView2 PDF viewer — DOM text is unavailable. Use browser_screenshot (tip: navigate with ?v=2#page=N&zoom=50 to jump to a specific page).]",
+        length: 0,
+        truncated: false
+      };
+    }
     const maxChars = Math.min(Math.max(Number(args.maxChars) || 12000, 200), 60000);
     const root = args.selector ? document.querySelector(String(args.selector)) : document.body;
     if (!root) {
@@ -198,14 +230,23 @@
   function doClick(args) {
     const el = resolveTarget(args);
     const doubleClick = args.doubleClick === true;
-    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    let rect = el.getBoundingClientRect();
+    let clickTarget = el;
+    if ((rect.width === 0 || rect.height === 0) && el instanceof HTMLInputElement && (el.type === "radio" || el.type === "checkbox")) {
+      const labelEl = (el.labels && el.labels[0]) || el.parentElement;
+      if (labelEl) {
+        clickTarget = labelEl;
+        rect = labelEl.getBoundingClientRect();
+      }
+    }
+    clickTarget.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     el.focus?.();
-    const rect = el.getBoundingClientRect();
+    rect = clickTarget.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
     const fireClickCycle = (detail) => {
       for (const evType of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
-        el.dispatchEvent(new MouseEvent(evType, { bubbles: true, cancelable: true, clientX: cx, clientY: cy, detail, view: window }));
+        clickTarget.dispatchEvent(new MouseEvent(evType, { bubbles: true, cancelable: true, clientX: cx, clientY: cy, detail, view: window }));
       }
       el.click();
     };

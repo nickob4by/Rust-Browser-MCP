@@ -714,9 +714,21 @@ fn handle_rpc_tool(
                 }
             };
             let wait_until = resolve_wait_until(&args);
+            let same_doc_hash_only = tab_manager
+                .get(tid)
+                .and_then(|t| url::Url::parse(&t.url).ok())
+                .map(|prev| {
+                    prev.scheme() == url.scheme()
+                        && prev.host_str() == url.host_str()
+                        && prev.port() == url.port()
+                        && prev.path() == url.path()
+                        && prev.query() == url.query()
+                        && prev.fragment() != url.fragment()
+                })
+                .unwrap_or(false);
             let load_result = if let Some(tab) = tab_manager.get_mut(tid) {
                 tab.url = url.to_string();
-                tab.loading = true;
+                tab.loading = !same_doc_hash_only;
                 tab.webview.load_url(url.as_str()).map_err(|e| format!("Navigation failed: {e}"))
             } else {
                 Err(format!("Tab {tid} not found."))
@@ -724,15 +736,16 @@ fn handle_rpc_tool(
             match load_result {
                 Ok(()) => {
                     let payload = json!({ "navigated": true, "tabId": tid, "url": url.as_str() });
-                    match wait_until {
-                        "none" => {
-                            let _ = reply.send(RpcResponse::ok(id, payload));
-                        }
-                        "domcontentloaded" | "selector" => {
-                            tab_manager.register_dcl_waiter(tid, id, payload, reply);
-                        }
-                        _ => {
-                            tab_manager.register_load_waiter(tid, id, payload, reply);
+                    if same_doc_hash_only || wait_until == "none" {
+                        let _ = reply.send(RpcResponse::ok(id, payload));
+                    } else {
+                        match wait_until {
+                            "domcontentloaded" | "selector" => {
+                                tab_manager.register_dcl_waiter(tid, id, payload, reply);
+                            }
+                            _ => {
+                                tab_manager.register_load_waiter(tid, id, payload, reply);
+                            }
                         }
                     }
                     true
@@ -770,6 +783,13 @@ fn handle_rpc_tool(
                     return false;
                 }
             };
+            if tab_manager.active_tab_id() != Some(tid) {
+                let _ = reply.send(RpcResponse::err(
+                    id,
+                    format!("Tab {tid} is not active. Call browser_switch_tab first before taking a screenshot."),
+                ));
+                return false;
+            }
             let Some(tab) = tab_manager.get(tid) else {
                 let _ = reply.send(RpcResponse::err(id, format!("Tab {tid} not found.")));
                 return false;
