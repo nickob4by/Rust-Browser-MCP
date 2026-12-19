@@ -468,8 +468,10 @@
       el.dispatchEvent(new Event("change", { bubbles: true }));
     }
 
-    // Wait two animation frames + brief settle for React/Lexical reconciliation
-    await waitForReconciliation();
+    // Wait two animation frames + brief settle for React/Lexical reconciliation on rich-text editors
+    if (el.isContentEditable) {
+      await waitForReconciliation();
+    }
 
     // Re-resolve if the editor replaced the DOM node during reconciliation
     if (!el.isConnected) {
