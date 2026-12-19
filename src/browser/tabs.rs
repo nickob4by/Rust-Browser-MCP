@@ -141,6 +141,7 @@ impl TabManager {
         let title_proxy = proxy.clone();
         let load_proxy = proxy.clone();
         let dl_done_proxy = proxy.clone();
+        let new_win_proxy = proxy.clone();
         let dl_dir = self.downloads_dir.clone();
 
         let webview = WebViewBuilder::with_web_context(web_context)
@@ -179,6 +180,13 @@ impl TabManager {
             .with_ipc_handler(move |req| {
                 let body = req.into_body();
                 let _ = ipc_proxy.send_event(BrowserEvent::DomIpc { tab_id, body });
+            })
+            .with_new_window_req_handler(move |url| {
+                let _ = new_win_proxy.send_event(BrowserEvent::NewWindowRequested {
+                    source_tab_id: tab_id,
+                    url,
+                });
+                false
             })
             .build_as_child(window)
             .map_err(|e| format!("Failed to create tab WebView: {e}"))?;
@@ -241,6 +249,14 @@ impl TabManager {
 
     pub fn active_tab_id(&self) -> Option<u64> {
         self.active_tab_id
+    }
+
+    pub fn is_ai_tab(&self, tab_id: u64) -> bool {
+        self.tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.is_ai_tab)
+            .unwrap_or(false)
     }
 
     pub fn resolve_tab_id(&self, requested: Option<u64>) -> Result<u64, String> {

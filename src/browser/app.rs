@@ -44,6 +44,10 @@ pub enum BrowserEvent {
         path: Option<String>,
         success: bool,
     },
+    NewWindowRequested {
+        source_tab_id: u64,
+        url: String,
+    },
     RpcCall {
         id: String,
         tool: String,
@@ -275,6 +279,26 @@ pub fn run_browser(
                 }
                 BrowserEvent::DownloadCompleted { url, path, success } => {
                     tab_manager.on_download_completed(url, path, success);
+                }
+                BrowserEvent::NewWindowRequested { source_tab_id, url } => {
+                    if let Ok(safe_url) = assert_safe_http_url(&url) {
+                        if guardrails.policy.check_url(&safe_url).is_ok() {
+                            let is_ai = tab_manager.is_ai_tab(source_tab_id);
+                            if tab_manager
+                                .open_tab(
+                                    &window,
+                                    &mut web_context,
+                                    proxy.clone(),
+                                    safe_url.as_str(),
+                                    true,
+                                    is_ai,
+                                )
+                                .is_ok()
+                            {
+                                push_chrome_state(&chrome_webview, &tab_manager, &guardrails, port);
+                            }
+                        }
+                    }
                 }
                 BrowserEvent::RpcCall {
                     id,
