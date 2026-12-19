@@ -35,49 +35,46 @@ pub fn validate_upload_paths(files: &[String]) -> Result<Vec<String>, String> {
     Ok(resolved)
 }
 
-/// Recursively search a pierced CDP `DOM.getDocument` tree (children, shadowRoots,
-/// and iframe `contentDocument`s) for the first `<input type="file">` node and return
-/// its `backendNodeId`.
-#[cfg(target_os = "windows")]
-fn find_file_input_backend_node_id(node: &Value) -> Option<i64> {
-    if node.get("nodeName").and_then(|v| v.as_str()).map(|s| s.eq_ignore_ascii_case("INPUT")).unwrap_or(false) {
-        if let Some(attrs) = node.get("attributes").and_then(|v| v.as_array()) {
-            let mut i = 0;
-            while i + 1 < attrs.len() {
-                if attrs[i].as_str().map(|k| k.eq_ignore_ascii_case("type")).unwrap_or(false)
-                    && attrs[i + 1].as_str().map(|v| v.eq_ignore_ascii_case("file")).unwrap_or(false)
-                {
-                    return node.get("backendNodeId").and_then(|b| b.as_i64());
-                }
-                i += 2;
-            }
-        }
-    }
-    if let Some(doc) = node.get("contentDocument") {
-        if let Some(found) = find_file_input_backend_node_id(doc) {
-            return Some(found);
-        }
-    }
-    if let Some(shadows) = node.get("shadowRoots").and_then(|v| v.as_array()) {
-        for s in shadows {
-            if let Some(found) = find_file_input_backend_node_id(s) {
-                return Some(found);
-            }
-        }
-    }
-    if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
-        for c in children {
-            if let Some(found) = find_file_input_backend_node_id(c) {
-                return Some(found);
-            }
-        }
-    }
-    None
+/// Build a compact JS expression that locates the first matching `<input type="file">`
+/// element across the main document, shadow roots, and same-origin iframes.
+#[cfg(any(target_os = "windows", test))]
+fn build_find_file_input_expr(selector: &str) -> String {
+    let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"input[type=\\\"file\\\"]\"".to_string());
+    format!(
+        r#"(() => {{
+  const sel = {sel_json};
+  const search = (root, q) => {{
+    try {{
+      const direct = root.querySelector(q);
+      if (direct) return direct;
+    }} catch (_) {{}}
+    const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (let i = 0; i < all.length; i++) {{
+      const el = all[i];
+      if (el.shadowRoot) {{
+        const found = search(el.shadowRoot, q);
+        if (found) return found;
+      }}
+    }}
+    const frames = root.querySelectorAll ? root.querySelectorAll('iframe') : [];
+    for (let i = 0; i < frames.length; i++) {{
+      try {{
+        if (frames[i].contentDocument) {{
+          const found = search(frames[i].contentDocument, q);
+          if (found) return found;
+        }}
+      }} catch (_) {{}}
+    }}
+    return null;
+  }};
+  return search(document, sel) || (sel !== 'input[type="file"]' ? search(document, 'input[type="file"]') : null);
+}})()"#
+    )
 }
 
 /// Attach local files to a file input (`<input type="file">`) via WebView2 DevTools Protocol
-/// (`DOM.getDocument` -> `DOM.querySelector` / pierced iframe & shadow-DOM fallback -> `DOM.setFileInputFiles`),
-/// bypassing the OS file dialog.
+/// (`Runtime.evaluate` objectId -> `DOM.setFileInputFiles`, with lightweight `DOM.getDocument(depth=0)`
+/// + `DOM.querySelector` fallback), bypassing the OS file dialog and avoiding oversized pierced DOM dumps.
 #[cfg(target_os = "windows")]
 pub fn upload_files_response(
     webview: &WebView,
@@ -114,110 +111,193 @@ pub fn upload_files_response(
     };
 
     let reply_cell = Rc::new(RefCell::new(Some((id, reply))));
-    let reply_step1 = reply_cell.clone();
-    let core_step1 = core.clone();
-    let selector_step1 = selector.clone();
+    let reply_eval = reply_cell.clone();
+    let core_eval = core.clone();
+    let selector_eval = selector.clone();
+    let files_eval = validated.clone();
 
-    let doc_handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
-        move |hr, result_json| {
-            if let Err(e) = hr {
-                if let Some((req_id, tx)) = reply_step1.borrow_mut().take() {
-                    let _ = tx.send(RpcResponse::err(
-                        req_id,
-                        format!("CDP DOM.getDocument failed: {e}"),
-                    ));
+    let eval_handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+        move |hr, eval_json| {
+            let object_id = if hr.is_ok() {
+                serde_json::from_str::<Value>(&eval_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("result")
+                            .and_then(|r| r.get("objectId"))
+                            .and_then(|oid| oid.as_str())
+                            .map(|s| s.to_string())
+                    })
+            } else {
+                None
+            };
+
+            if let Some(oid) = object_id {
+                let reply_set = reply_eval.clone();
+                let selector_set = selector_eval.clone();
+                let files_set = files_eval.clone();
+                let set_handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                    move |hr_set, _set_json| {
+                        if let Some((req_id, tx)) = reply_set.borrow_mut().take() {
+                            let resp = match hr_set {
+                                Ok(()) => RpcResponse::ok(
+                                    req_id,
+                                    json!({
+                                        "uploaded": true,
+                                        "tabId": tab_id,
+                                        "selector": selector_set,
+                                        "files": files_set
+                                    }),
+                                ),
+                                Err(e) => RpcResponse::err(
+                                    req_id,
+                                    format!("CDP DOM.setFileInputFiles failed: {e}"),
+                                ),
+                            };
+                            let _ = tx.send(resp);
+                        }
+                        Ok(())
+                    },
+                ));
+                let set_params = HSTRING::from(json!({ "objectId": oid, "files": files_eval }).to_string());
+                if let Err(e) = unsafe {
+                    core_eval.CallDevToolsProtocolMethod(
+                        w!("DOM.setFileInputFiles"),
+                        &set_params,
+                        &set_handler,
+                    )
+                } {
+                    if let Some((req_id, tx)) = reply_eval.borrow_mut().take() {
+                        let _ = tx.send(RpcResponse::err(
+                            req_id,
+                            format!("DOM.setFileInputFiles call failed: {e}"),
+                        ));
+                    }
                 }
                 return Ok(());
             }
-            let parsed_doc = serde_json::from_str::<Value>(&result_json).ok();
-            let root_node = parsed_doc.as_ref().and_then(|v| v.get("root"));
-            let root_id = root_node
-                .and_then(|r| r.get("nodeId").and_then(|n| n.as_i64()))
-                .unwrap_or(0);
-            let pierced_backend_id = root_node.and_then(find_file_input_backend_node_id);
 
-            if root_id <= 0 && pierced_backend_id.is_none() {
-                if let Some((req_id, tx)) = reply_step1.borrow_mut().take() {
-                    let _ = tx.send(RpcResponse::err(
-                        req_id,
-                        "CDP DOM.getDocument returned no root nodeId.",
-                    ));
-                }
-                return Ok(());
-            }
+            // Fallback: lightweight DOM.getDocument(depth=0) -> DOM.querySelector -> DOM.setFileInputFiles.
+            let reply_doc = reply_eval.clone();
+            let core_doc = core_eval.clone();
+            let selector_doc = selector_eval.clone();
+            let files_doc = files_eval.clone();
 
-            let reply_step2 = reply_step1.clone();
-            let core_step2 = core_step1.clone();
-            let selector_step2 = selector_step1.clone();
-            let files_step2 = validated.clone();
-
-            let qs_handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
-                move |hr2, qs_json| {
-                    let node_id = if hr2.is_ok() {
-                        serde_json::from_str::<Value>(&qs_json)
-                            .ok()
-                            .and_then(|v| v.get("nodeId").and_then(|n| n.as_i64()))
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
-
-                    let set_params = if node_id > 0 {
-                        json!({ "nodeId": node_id, "files": files_step2 }).to_string()
-                    } else if let Some(bid) = pierced_backend_id {
-                        json!({ "backendNodeId": bid, "files": files_step2 }).to_string()
-                    } else {
-                        if let Some((req_id, tx)) = reply_step2.borrow_mut().take() {
+            let doc_handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                move |hr_doc, doc_json| {
+                    if let Err(e) = hr_doc {
+                        if let Some((req_id, tx)) = reply_doc.borrow_mut().take() {
+                            let _ = tx.send(RpcResponse::err(
+                                req_id,
+                                format!("CDP DOM.getDocument failed: {e}"),
+                            ));
+                        }
+                        return Ok(());
+                    }
+                    let root_id = serde_json::from_str::<Value>(&doc_json)
+                        .ok()
+                        .and_then(|v| v.get("root").and_then(|r| r.get("nodeId")).and_then(|n| n.as_i64()))
+                        .unwrap_or(0);
+                    if root_id <= 0 {
+                        if let Some((req_id, tx)) = reply_doc.borrow_mut().take() {
                             let _ = tx.send(RpcResponse::err(
                                 req_id,
                                 format!(
-                                    "File input matching selector '{selector_step2}' not found in DOM, shadow roots, or iframes."
+                                    "File input matching selector '{selector_doc}' not found (Runtime.evaluate returned no objectId and DOM.getDocument returned no root nodeId)."
                                 ),
                             ));
                         }
                         return Ok(());
-                    };
+                    }
 
-                    let reply_step3 = reply_step2.clone();
-                    let selector_step3 = selector_step2.clone();
-                    let files_step3 = files_step2.clone();
+                    let reply_qs = reply_doc.clone();
+                    let core_qs = core_doc.clone();
+                    let selector_qs = selector_doc.clone();
+                    let files_qs = files_doc.clone();
 
-                    let set_handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
-                        move |hr3, _set_json| {
-                            if let Some((req_id, tx)) = reply_step3.borrow_mut().take() {
-                                let resp = match hr3 {
-                                    Ok(()) => RpcResponse::ok(
+                    let qs_handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                        move |hr_qs, qs_json| {
+                            let node_id = if hr_qs.is_ok() {
+                                serde_json::from_str::<Value>(&qs_json)
+                                    .ok()
+                                    .and_then(|v| v.get("nodeId").and_then(|n| n.as_i64()))
+                                    .unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            if node_id <= 0 {
+                                if let Some((req_id, tx)) = reply_qs.borrow_mut().take() {
+                                    let _ = tx.send(RpcResponse::err(
                                         req_id,
-                                        json!({
-                                            "uploaded": true,
-                                            "tabId": tab_id,
-                                            "selector": selector_step3,
-                                            "files": files_step3
-                                        }),
-                                    ),
-                                    Err(e) => RpcResponse::err(
+                                        format!(
+                                            "File input matching selector '{selector_qs}' not found in DOM, shadow roots, or iframes."
+                                        ),
+                                    ));
+                                }
+                                return Ok(());
+                            }
+
+                            let reply_set = reply_qs.clone();
+                            let selector_set = selector_qs.clone();
+                            let files_set = files_qs.clone();
+                            let set_handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                                move |hr_set, _set_json| {
+                                    if let Some((req_id, tx)) = reply_set.borrow_mut().take() {
+                                        let resp = match hr_set {
+                                            Ok(()) => RpcResponse::ok(
+                                                req_id,
+                                                json!({
+                                                    "uploaded": true,
+                                                    "tabId": tab_id,
+                                                    "selector": selector_set,
+                                                    "files": files_set
+                                                }),
+                                            ),
+                                            Err(e) => RpcResponse::err(
+                                                req_id,
+                                                format!("CDP DOM.setFileInputFiles failed: {e}"),
+                                            ),
+                                        };
+                                        let _ = tx.send(resp);
+                                    }
+                                    Ok(())
+                                },
+                            ));
+
+                            let set_params = HSTRING::from(
+                                json!({ "nodeId": node_id, "files": files_qs }).to_string(),
+                            );
+                            if let Err(e) = unsafe {
+                                core_qs.CallDevToolsProtocolMethod(
+                                    w!("DOM.setFileInputFiles"),
+                                    &set_params,
+                                    &set_handler,
+                                )
+                            } {
+                                if let Some((req_id, tx)) = reply_qs.borrow_mut().take() {
+                                    let _ = tx.send(RpcResponse::err(
                                         req_id,
-                                        format!("CDP DOM.setFileInputFiles failed: {e}"),
-                                    ),
-                                };
-                                let _ = tx.send(resp);
+                                        format!("DOM.setFileInputFiles call failed: {e}"),
+                                    ));
+                                }
                             }
                             Ok(())
                         },
                     ));
 
-                    let set_params_h = HSTRING::from(set_params);
+                    let qs_params = HSTRING::from(
+                        json!({ "nodeId": root_id, "selector": selector_doc }).to_string(),
+                    );
                     if let Err(e) = unsafe {
-                        core_step2.CallDevToolsProtocolMethod(
-                            w!("DOM.setFileInputFiles"),
-                            &set_params_h,
-                            &set_handler,
+                        core_doc.CallDevToolsProtocolMethod(
+                            w!("DOM.querySelector"),
+                            &qs_params,
+                            &qs_handler,
                         )
                     } {
-                        if let Some((req_id, tx)) = reply_step2.borrow_mut().take() {
+                        if let Some((req_id, tx)) = reply_doc.borrow_mut().take() {
                             let _ = tx.send(RpcResponse::err(
                                 req_id,
-                                format!("DOM.setFileInputFiles call failed: {e}"),
+                                format!("DOM.querySelector call failed: {e}"),
                             ));
                         }
                     }
@@ -225,23 +305,14 @@ pub fn upload_files_response(
                 },
             ));
 
-            let qs_params = json!({
-                "nodeId": root_id,
-                "selector": selector_step1
-            })
-            .to_string();
-            let qs_params_h = HSTRING::from(qs_params);
+            let doc_params = HSTRING::from(r#"{"depth":0}"#);
             if let Err(e) = unsafe {
-                core_step1.CallDevToolsProtocolMethod(
-                    w!("DOM.querySelector"),
-                    &qs_params_h,
-                    &qs_handler,
-                )
+                core_eval.CallDevToolsProtocolMethod(w!("DOM.getDocument"), &doc_params, &doc_handler)
             } {
-                if let Some((req_id, tx)) = reply_step1.borrow_mut().take() {
+                if let Some((req_id, tx)) = reply_eval.borrow_mut().take() {
                     let _ = tx.send(RpcResponse::err(
                         req_id,
-                        format!("DOM.querySelector call failed: {e}"),
+                        format!("DOM.getDocument call failed: {e}"),
                     ));
                 }
             }
@@ -249,14 +320,20 @@ pub fn upload_files_response(
         },
     ));
 
-    let doc_params = HSTRING::from(r#"{"depth":-1,"pierce":true}"#);
+    let eval_params = HSTRING::from(
+        json!({
+            "expression": build_find_file_input_expr(&selector),
+            "returnByValue": false
+        })
+        .to_string(),
+    );
     if let Err(e) = unsafe {
-        core.CallDevToolsProtocolMethod(w!("DOM.getDocument"), &doc_params, &doc_handler)
+        core.CallDevToolsProtocolMethod(w!("Runtime.evaluate"), &eval_params, &eval_handler)
     } {
         if let Some((req_id, tx)) = reply_cell.borrow_mut().take() {
             let _ = tx.send(RpcResponse::err(
                 req_id,
-                format!("DOM.getDocument call failed: {e}"),
+                format!("Runtime.evaluate call failed: {e}"),
             ));
         }
     }
